@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>📈 Panel Dirección — FASTA JP II</title>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.39.8/dist/umd/supabase.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 :root{
   --bg:#f4f6fa; --card:#fff; --text1:#1e2761; --text2:#2e2e2e; --text3:#5a6b74;
@@ -164,7 +165,7 @@ tbody tr:hover{background:#fafbfd}
 
 <!-- TOP NAV -->
 <nav class="top-nav" id="topNav" style="display:none">
-  <h1>📈 Panel Dirección — FASTA JP II <span title="Versión del código publicado. Si no coincide con la que te pasaron, recargá con Ctrl+F5." style="font-size:10px;font-weight:700;background:rgba(0,0,0,.18);padding:2px 7px;border-radius:10px;margin-left:6px;vertical-align:middle">v2026-12-13</span></h1>
+  <h1>📈 Panel Dirección — FASTA JP II <span title="Versión del código publicado. Si no coincide con la que te pasaron, recargá con Ctrl+F5." style="font-size:10px;font-weight:700;background:rgba(0,0,0,.18);padding:2px 7px;border-radius:10px;margin-left:6px;vertical-align:middle">v2026-12-13b</span></h1>
   <div class="user">
     <span id="userLabel">—</span>
     <button onclick="volverPlataforma()" title="Volver al launcher">🏠 Plataforma</button>
@@ -180,7 +181,7 @@ tbody tr:hover{background:#fafbfd}
   <button onclick="showTab('convivencia')" data-tab="convivencia">🤝 Convivencia</button>
   <button onclick="showTab('inclusion')" data-tab="inclusion">🧠 Inclusión & SOE</button>
   <button onclick="showTab('anecdotario')" data-tab="anecdotario">📒 Anecdotario</button>
-  <button onclick="showTab('promocion')" data-tab="promocion">🎓 Proyección Promoción</button>
+  <button onclick="showTab('promocion')" data-tab="promocion">🎓 Promoción y egresados</button>
   <button onclick="showTab('actividad')" data-tab="actividad">👩‍🏫 Actividad Docente</button>
 </div>
 
@@ -388,19 +389,9 @@ tbody tr:hover{background:#fafbfd}
     </div>
   </div>
 
-  <!-- Tab Promoción -->
+  <!-- Tab Promoción de fin de año + guarda de egresados (v2026-12-13b) -->
   <div id="tab-promocion" class="hidden">
-    <div class="soon">
-      <div class="big">🎓</div>
-      <h3>Proyección de Promoción — Próxima iteración</h3>
-      <p style="margin:10px 0 0;font-size:13px">En desarrollo. Esta sección va a incluir:</p>
-      <ul>
-        <li>Por grado: cuántos promocionan / intensifican / repiten</li>
-        <li>Alertas específicas de 7° (pasan a Secundario)</li>
-        <li>Proyección a cierre de ciclo según notas actuales</li>
-        <li>Alumnos limítrofes (al borde entre categorías)</li>
-      </ul>
-    </div>
+    <div id="prRoot"></div>
   </div>
 
   <!-- Tab Actividad -->
@@ -547,6 +538,7 @@ function showTab(t){
   if(t === 'convivencia') renderConvivencia();
   if(t === 'inclusion') renderInclusion();
   if(t === 'anecdotario') renderAnecdotario();
+  if(t === 'promocion') prIniciar();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -613,6 +605,571 @@ async function recargarDatos(){
   await cargarDatos();
   if(btn){ btn.disabled = false; btn.textContent = '🔄 Recargar'; }
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// PROMOCIÓN DE FIN DE AÑO + GUARDA DE EGRESADOS (v2026-12-13)
+// Mismo código en el GEI y en el Panel Dirección. Guarda en Supabase:
+//  · promocion_ejecutar(ciclo, grado, items, app): todo junto o nada.
+//    1º→6º pasan al grado siguiente o repiten; 7º egresa o repite.
+//  · El egresado NO se borra: queda en alumnos con activo=false,
+//    egresado=true y su último grado (7º). Sus notas, cierres, convivencia y
+//    anecdotario siguen ligados por alumno_id y por el grado en que se cursó.
+//  · En la tabla promociones queda una FOTO del año de cada alumno (notas por
+//    materia, convivencia, anecdotario) para consultarla o exportarla.
+//  · Cada app define prApp: { nombre, puedo(), notas(alId, gradoUI), despues(cambios) }
+// Necesita SQL_2_CREA_tabla_promociones_y_funciones.sql (gei/sql/promocion/).
+// ════════════════════════════════════════════════════════════════════════════
+const PR_GRADOS = ['1°','2°','3°','4°','5°','6°','7°'];
+const PR_EQUIV = { leve: 1, moderada: 2, grave: 3 };
+let pr = {
+  ciclo: null, grado: '7°', alumnos: [], promos: [], conv: {}, faltaSql: false,
+  error: '', cargando: false, egresados: [], egFiltro: '', egCiclo: '', cargado: false
+};
+
+function prE(t){ return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
+function prGUI(g){ const m = String(g == null ? '' : g).match(/\d+/); return m ? m[0] + '°' : String(g || ''); }
+function prGDB(g){ const m = String(g == null ? '' : g).match(/\d+/); return m ? m[0] + 'º grado' : String(g || ''); }
+function prSig(g){ const i = PR_GRADOS.indexOf(prGUI(g)); return i >= 0 && i < PR_GRADOS.length - 1 ? PR_GRADOS[i + 1] : null; }
+function prR2(n){ return Math.round(n * 100) / 100; }
+function prFmt(n){ return n === null || n === undefined || isNaN(n) ? '—' : Number(n).toFixed(2); }
+// Enero y febrero pertenecen al ciclo lectivo anterior (igual que Convivencia y el GEI)
+function prCicloActual(){ const h = new Date(), m = h.getMonth() + 1; return String(m <= 2 ? h.getFullYear() - 1 : h.getFullYear()); }
+function prValoracion(ll){ return ll >= 10 ? 'Regular' : ll >= 5 ? 'Bueno' : 'Muy bueno'; }
+function prBtn(color){
+  const c = { azul: '#1d3a5f', verde: '#2e7d4f', rojo: '#a34434', gris: '#6b7280', claro: '#ffffff' }[color] || color;
+  const txt = color === 'claro' ? '#1d3a5f' : '#fff';
+  const borde = color === 'claro' ? '1px solid #b8c7d9' : '1px solid ' + c;
+  return `background:${c};color:${txt};border:${borde};border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer`;
+}
+const PR_TH = 'padding:7px 8px;text-align:left;font-size:11px;color:#55657a;border-bottom:2px solid #dde5e9;background:#f6f8fb';
+const PR_TD = 'padding:6px 8px;border-bottom:1px solid #eef1f4;font-size:12px;vertical-align:top';
+const PR_CARD = 'background:#fff;border:1px solid #dde5e9;border-radius:10px;padding:16px;margin-bottom:16px';
+
+async function prLeer(tabla, cols, filtro, orden){
+  const PAG = 1000; let desde = 0, acum = [];
+  for(;;){
+    let q = sb.from(tabla).select(cols);
+    if(filtro) q = filtro(q);
+    (orden || ['id']).forEach(c => { q = q.order(c, { ascending: true }); });
+    const { data, error } = await q.range(desde, desde + PAG - 1);
+    if(error) throw error;
+    if(!data || !data.length) break;
+    acum = acum.concat(data);
+    if(data.length < PAG) break;
+    desde += data.length;
+    if(desde > 200000) break;
+  }
+  return acum;
+}
+// .in() en tandas para no armar URLs gigantes
+async function prLeerEn(tabla, cols, campo, ids, extra){
+  let acum = [];
+  for(let i = 0; i < ids.length; i += 150){
+    const parte = ids.slice(i, i + 150);
+    const filas = await prLeer(tabla, cols, q => { q = q.in(campo, parte); return extra ? extra(q) : q; }, [campo]);
+    acum = acum.concat(filas);
+  }
+  return acum;
+}
+function prEsFaltaTabla(e){
+  const m = String((e && (e.message || e.details)) || e || '');
+  return /promociones|egresado|egreso_ciclo|promocion_ejecutar|does not exist|schema cache|Could not find/i.test(m);
+}
+
+// ── Entrada: dibuja todo en #prRoot ───────────────────────────────────────
+async function prIniciar(forzar){
+  const root = document.getElementById('prRoot');
+  if(!root) return;
+  if(!prApp.puedo()){
+    root.innerHTML = `<div style="${PR_CARD}">⛔ La promoción de fin de año solo la pueden hacer admin, dirección o coordinación.</div>`;
+    return;
+  }
+  if(!pr.ciclo) pr.ciclo = prCicloActual();
+  if(pr.cargado && !forzar){ prRender(); return; }
+  root.innerHTML = `<div style="${PR_CARD}">⏳ Cargando promoción…</div>`;
+  await prCargar();
+  prRender();
+}
+
+async function prCargar(){
+  pr.cargando = true; pr.error = ''; pr.faltaSql = false;
+  try {
+    pr.alumnos = (await prLeer('alumnos', 'id, nombre, grado, activo', q => q.eq('activo', true), ['nombre','id']))
+      .map(a => Object.assign({}, a, { gUI: prGUI(a.grado) }));
+  } catch(e){ pr.error = 'No se pudieron leer los alumnos: ' + (e.message || e); pr.alumnos = []; }
+  try {
+    pr.promos = await prLeer('promociones',
+      'id, created_at, ciclo, alumno_id, alumno_nombre, grado_origen, grado_destino, accion, hecho_por_nombre, app',
+      q => q.eq('ciclo', pr.ciclo), ['id']);
+  } catch(e){
+    pr.promos = [];
+    if(prEsFaltaTabla(e)) pr.faltaSql = true; else pr.error = 'No se pudo leer el historial de promociones: ' + (e.message || e);
+  }
+  try {
+    pr.egresados = pr.faltaSql ? [] : await prLeer('alumnos', 'id, nombre, grado, egreso_ciclo', q => q.eq('egresado', true), ['nombre','id']);
+  } catch(e){ pr.egresados = []; if(prEsFaltaTabla(e)) pr.faltaSql = true; }
+  pr.cargando = false; pr.cargado = true;
+}
+
+// Convivencia y anecdotario del ciclo para un grupo de alumnos
+async function prCargarConv(ids){
+  const out = {};
+  ids.forEach(id => { out[id] = { llamados: 0, faltas: 0, reconocimientos: 0, virtudes: {}, anecdotario: 0 }; });
+  if(!ids.length) return out;
+  const c = pr.ciclo, desde = c + '-03-01T00:00:00', hasta = (Number(c) + 1) + '-03-01T00:00:00';
+  const avisos = [];
+  try {
+    const regs = await prLeerEn('registros', 'id, alumno_id, gravedad, equiv, ano_escolar', 'alumno_id', ids, q => q.eq('ano_escolar', c));
+    regs.forEach(r => { const o = out[r.alumno_id]; if(!o) return; o.faltas++; o.llamados += Number(r.equiv) || PR_EQUIV[r.gravedad] || 1; });
+  } catch(e){ avisos.push('convivencia'); }
+  try {
+    const recs = await prLeerEn('reconocimientos', 'id, alumno_id, virtud_nombre, ano_escolar', 'alumno_id', ids, q => q.eq('ano_escolar', c));
+    recs.forEach(r => { const o = out[r.alumno_id]; if(!o) return; o.reconocimientos++; if(r.virtud_nombre) o.virtudes[r.virtud_nombre] = (o.virtudes[r.virtud_nombre] || 0) + 1; });
+  } catch(e){ avisos.push('reconocimientos'); }
+  try {
+    const an = await prLeerEn('anecdotario', 'id, alumno_id, fecha_hora', 'alumno_id', ids, q => q.gte('fecha_hora', desde).lt('fecha_hora', hasta));
+    an.forEach(r => { const o = out[r.alumno_id]; if(o) o.anecdotario++; });
+  } catch(e){ avisos.push('anecdotario'); }
+  out._avisos = avisos;
+  return out;
+}
+
+function prResumenNotas(alId, gUI){
+  let filas = [];
+  try { filas = prApp.notas(alId, gUI) || []; } catch(e){ console.warn('⚠ Promoción: notas', e); }
+  const anuales = filas.map(f => f.anual).filter(v => v !== null && v !== undefined && !isNaN(v));
+  const prom = anuales.length ? prR2(anuales.reduce((a,b) => a + b, 0) / anuales.length) : null;
+  const bajo7 = filas.filter(f => { const v = f.cf !== null && f.cf !== undefined ? f.cf : f.anual; return v !== null && v !== undefined && v < 7; });
+  return { filas, prom, bajo7 };
+}
+
+function prFoto(al, gUI){
+  const n = prResumenNotas(al.id, gUI);
+  const cv = pr.conv[al.id] || { llamados: 0, faltas: 0, reconocimientos: 0, virtudes: {}, anecdotario: 0 };
+  return {
+    version: 1, ciclo: pr.ciclo, grado: prGDB(gUI), generado: new Date().toISOString(), app: prApp.nombre,
+    notas: n.filas.map(f => ({ materia: f.materia, p1: f.p1, p2: f.p2, int: f.int, cf: f.cf, acred: f.acred, anual: f.anual, estado: f.estado || '' })),
+    promedio_anual: n.prom,
+    convivencia: { llamados: cv.llamados, valoracion: prValoracion(cv.llamados), faltas: cv.faltas,
+                   reconocimientos: cv.reconocimientos, virtudes: cv.virtudes },
+    anecdotario: { registros: cv.anecdotario },
+    avisos: pr.conv._avisos || []
+  };
+}
+
+// ── Pantalla ──────────────────────────────────────────────────────────────
+function prRender(){
+  const root = document.getElementById('prRoot');
+  if(!root) return;
+  const cAct = Number(prCicloActual());
+  const ciclos = [String(cAct), String(cAct - 1)];
+  if(!ciclos.includes(pr.ciclo)) ciclos.unshift(pr.ciclo);
+
+  let h = '';
+  if(pr.faltaSql){
+    h += `<div style="${PR_CARD};background:#fff4e5;border-color:#f0c36d">
+      <strong>⚠ Falta preparar la base.</strong> Antes de usar la promoción hay que correr en Supabase el archivo
+      <code>SQL_2_CREA_tabla_promociones_y_funciones.sql</code> (carpeta gei/sql/promocion). Después tocá 🔄 Recargar.</div>`;
+  }
+  if(pr.error) h += `<div style="${PR_CARD};background:#fdecea;border-color:#f5c2c0">❌ ${prE(pr.error)}</div>`;
+
+  // Avance por grado
+  const porGrado = PR_GRADOS.map(g => {
+    const als = pr.alumnos.filter(a => a.gUI === g);
+    const resueltos = als.filter(a => pr.promos.some(p => p.alumno_id === a.id)).length;
+    const origen = pr.promos.filter(p => prGUI(p.grado_origen) === g).length;
+    return { g, total: als.length, resueltos, origen };
+  });
+  h += `<div style="${PR_CARD}">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+      <h3 style="margin:0;font-size:16px;color:#1d3a5f">🎓 Promoción de fin de año</h3>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <label style="font-size:12px;font-weight:600">Ciclo lectivo que se cierra:</label>
+        <select id="prCiclo" onchange="prCambiarCiclo(this.value)" style="padding:5px 8px;border:1px solid #cfd8e3;border-radius:6px">
+          ${ciclos.map(c => `<option${c === pr.ciclo ? ' selected' : ''}>${c}</option>`).join('')}
+        </select>
+        <button style="${prBtn('claro')}" onclick="prIniciar(true)">🔄 Recargar</button>
+      </div>
+    </div>
+    <p style="font-size:12px;color:#55657a;margin:0 0 10px">
+      Cada alumno <strong>pasa al grado siguiente</strong> o <strong>repite</strong>. Los de <strong>7°</strong> quedan como
+      <strong>egresados</strong>: no se borran, se guardan con todo su historial por si secundaria lo pide.
+      Las notas, cierres, convivencia y anecdotario de ${prE(pr.ciclo)} <strong>no se tocan</strong>: quedan ligados al alumno y al grado en que lo cursó.
+    </p>
+    <div style="font-size:12px;background:#fff8e1;border:1px solid #f0dc9a;border-radius:8px;padding:8px 10px;margin-bottom:10px">
+      📌 Hacela cuando ya estén cerradas las notas y los boletines de ${prE(pr.ciclo)}. Conviene empezar por <strong>7°</strong> y bajar hasta 1°.
+      Si te equivocás con un alumno, se puede deshacer desde el historial de abajo.
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${porGrado.map(x => {
+        const listo = (x.total > 0 && x.resueltos === x.total) || (x.total === 0 && x.origen > 0);
+        const bg = x.g === pr.grado ? '#1d3a5f' : listo ? '#e3f1e8' : '#f1f4f8';
+        const col = x.g === pr.grado ? '#fff' : listo ? '#2e5e3f' : '#33475b';
+        return `<button onclick="prElegirGrado('${x.g}')" title="${x.origen} promoción(es) registradas desde ${x.g} en ${prE(pr.ciclo)}"
+          style="background:${bg};color:${col};border:1px solid #cfd8e3;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:700;cursor:pointer">
+          ${x.g} <span style="font-weight:500">${listo ? '✓' : x.resueltos + '/' + x.total}</span></button>`;
+      }).join('')}
+    </div>
+    <div id="prLista"></div>
+  </div>`;
+
+  // Historial del ciclo
+  h += `<div style="${PR_CARD}"><h3 style="margin:0 0 8px;font-size:15px;color:#1d3a5f">📜 Historial de promociones ${prE(pr.ciclo)}</h3>
+    <div id="prHistorial"></div></div>`;
+  // Guarda de egresados
+  h += `<div style="${PR_CARD}"><h3 style="margin:0 0 4px;font-size:15px;color:#1d3a5f">🗄️ Egresados (la guarda)</h3>
+    <p style="font-size:12px;color:#55657a;margin:0 0 8px">Alumnos que terminaron 7°. Se puede ver su resumen y exportar a Excel todo su historial (notas, cierres, convivencia, reconocimientos y anecdotario) para secundaria. Los casos SOE no se exportan por ser confidenciales.</p>
+    <div id="prEgresados"></div></div>`;
+  root.innerHTML = h;
+  prRenderLista();
+  prRenderHistorial();
+  prRenderEgresados();
+}
+
+function prCambiarCiclo(c){ pr.ciclo = c; pr.cargado = false; prIniciar(true); }
+function prElegirGrado(g){ pr.grado = g; prRender(); }
+
+async function prRenderLista(){
+  const el = document.getElementById('prLista');
+  if(!el) return;
+  const g = pr.grado, sig = prSig(g), es7 = !sig;
+  const als = pr.alumnos.filter(a => a.gUI === g).sort((a,b) => a.nombre.localeCompare(b.nombre, 'es'));
+  if(!als.length){ el.innerHTML = `<div style="padding:12px;color:#6b7280;font-size:13px">No hay alumnos activos en ${g}.</div>`; return; }
+  el.innerHTML = `<div style="padding:10px;color:#6b7280;font-size:12px">⏳ Leyendo notas y convivencia de ${g}…</div>`;
+  pr.conv = await prCargarConv(als.map(a => a.id));
+  if(pr.grado !== g) return;   // cambió de grado mientras cargaba
+  const pend = als.filter(a => !pr.promos.some(p => p.alumno_id === a.id));
+  let t = `<div style="font-size:12px;color:#33475b;margin-bottom:8px"><strong>${g}</strong> · ${als.length} alumno(s) · ${pend.length} sin resolver en ${prE(pr.ciclo)}.
+    ${es7 ? 'Los que terminan quedan como <strong>Egresados</strong>.' : `Los que pasan van a <strong>${sig}</strong>.`}</div>`;
+  if(pr.conv._avisos && pr.conv._avisos.length) t += `<div style="font-size:11px;color:#a34434;margin-bottom:6px">⚠ No se pudo leer: ${pr.conv._avisos.join(', ')}. La foto del año va a quedar sin esos datos.</div>`;
+  t += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">
+    <thead><tr><th style="${PR_TH}">Alumno/a</th><th style="${PR_TH};text-align:center">Prom. anual</th>
+    <th style="${PR_TH};text-align:center" title="Materias con Calificación Final (o anual) menor a 7">Materias &lt; 7</th>
+    <th style="${PR_TH};text-align:center">Llamados</th><th style="${PR_TH};text-align:center">Reconoc.</th>
+    <th style="${PR_TH};text-align:center;width:190px">Qué hace</th></tr></thead><tbody>`;
+  als.forEach(a => {
+    const p = pr.promos.find(x => x.alumno_id === a.id);
+    const n = prResumenNotas(a.id, g);
+    const cv = pr.conv[a.id] || {};
+    const bajo = n.bajo7.length ? `<span title="${prE(n.bajo7.map(f => f.materia).join(', '))}" style="color:#a34434;font-weight:700;cursor:help">⚠ ${n.bajo7.length}</span>` : '<span style="color:#2e7d4f">0</span>';
+    let accion;
+    if(p){
+      const txt = p.accion === 'promovido' ? `✅ Ya pasó a ${prGUI(p.grado_destino)}` : p.accion === 'egresado' ? '🎓 Ya egresó' : '🔄 Repite (ya registrado)';
+      const viene = prGUI(p.grado_origen) !== g ? ` <span style="color:#6b7280">(viene de ${prGUI(p.grado_origen)})</span>` : '';
+      accion = `<span style="font-size:11px;font-weight:600">${txt}${viene}</span>`;
+    } else {
+      accion = `<select id="prAcc_${a.id}" style="padding:4px 6px;border:1px solid #cfd8e3;border-radius:6px;font-size:12px;width:100%">
+        <option value="${es7 ? 'egresado' : 'promovido'}">${es7 ? '🎓 Egresa' : '✅ Pasa a ' + sig}</option>
+        <option value="repite">🔄 Repite ${g}</option>
+        <option value="">— Dejar para después —</option></select>`;
+    }
+    t += `<tr style="${p ? 'background:#f6f8fb' : ''}"><td style="${PR_TD}"><strong>${prE(a.nombre)}</strong></td>
+      <td style="${PR_TD};text-align:center">${prFmt(n.prom)}</td><td style="${PR_TD};text-align:center">${bajo}</td>
+      <td style="${PR_TD};text-align:center">${cv.llamados || 0}</td><td style="${PR_TD};text-align:center">${cv.reconocimientos || 0}</td>
+      <td style="${PR_TD};text-align:center">${accion}</td></tr>`;
+  });
+  t += `</tbody></table></div>`;
+  if(pend.length && !pr.faltaSql){
+    t += `<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button style="${prBtn('azul')}" onclick="prVistaPrevia()">👁 Vista previa y confirmar</button></div>`;
+  }
+  el.innerHTML = t;
+}
+
+function prModal(html, ancho){
+  prCerrarModal();
+  document.body.insertAdjacentHTML('beforeend', `<div id="prModal" style="position:fixed;inset:0;background:rgba(15,30,50,.45);z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding:30px 12px;overflow:auto" onclick="if(event.target===this)prCerrarModal()">
+    <div style="background:#fff;border-radius:12px;max-width:${ancho || 640}px;width:100%;padding:18px 20px;box-shadow:0 10px 40px rgba(0,0,0,.25)">${html}</div></div>`);
+}
+function prCerrarModal(){ const m = document.getElementById('prModal'); if(m) m.remove(); }
+
+function prVistaPrevia(){
+  const g = pr.grado, sig = prSig(g);
+  const als = pr.alumnos.filter(a => a.gUI === g && !pr.promos.some(p => p.alumno_id === a.id));
+  const grupos = { promovido: [], egresado: [], repite: [], '': [] };
+  als.forEach(a => { const s = document.getElementById('prAcc_' + a.id); grupos[s ? s.value : ''].push(a); });
+  const n = grupos.promovido.length + grupos.egresado.length + grupos.repite.length;
+  if(!n){ alert('No elegiste ninguna acción (todos quedaron en "Dejar para después").'); return; }
+  const lista = (arr) => arr.map(a => prE(a.nombre)).join(' · ') || '—';
+  let h = `<h3 style="margin:0 0 10px;color:#1d3a5f">🎓 Confirmar promoción de ${g} · ciclo ${prE(pr.ciclo)}</h3>`;
+  if(grupos.promovido.length) h += `<p style="font-size:13px;margin:6px 0"><strong>✅ Pasan a ${sig}: ${grupos.promovido.length}</strong><br><span style="font-size:12px;color:#55657a">${lista(grupos.promovido)}</span></p>`;
+  if(grupos.egresado.length) h += `<p style="font-size:13px;margin:6px 0"><strong>🎓 Egresan: ${grupos.egresado.length}</strong><br><span style="font-size:12px;color:#55657a">${lista(grupos.egresado)}</span></p>`;
+  if(grupos.repite.length) h += `<p style="font-size:13px;margin:6px 0;color:#8a4b00"><strong>🔄 Repiten ${g}: ${grupos.repite.length}</strong><br><span style="font-size:12px">${lista(grupos.repite)}</span></p>`;
+  if(grupos[''].length) h += `<p style="font-size:12px;margin:6px 0;color:#6b7280">— Quedan para después: ${grupos[''].length}</p>`;
+  h += `<div style="font-size:12px;background:#f6f8fb;border-radius:8px;padding:8px 10px;margin:10px 0">
+      Se guarda en Supabase una foto del año de cada uno (notas por materia, convivencia y anecdotario). No se borra ninguna nota.
+      ${grupos.egresado.length ? 'Los egresados salen de las listas de alumnos activos y pasan a la guarda.' : ''}</div>
+    <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">📝 Motivo / acta (queda en la auditoría) *</label>
+    <input id="prMotivo" style="width:100%;padding:7px 9px;border:1px solid #cfd8e3;border-radius:6px;box-sizing:border-box" placeholder="Ej: Cierre de ciclo ${prE(pr.ciclo)} según acta de promoción">
+    <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin:10px 0"><input type="checkbox" id="prRevise"> Revisé la lista y está bien</label>
+    <div id="prErr" style="color:#a34434;font-size:12px;min-height:16px"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+      <button style="${prBtn('claro')}" onclick="prCerrarModal()">Cancelar</button>
+      <button id="prBtnOk" style="${prBtn('verde')}" onclick="prEjecutar()">🎓 Confirmar promoción</button></div>`;
+  prModal(h);
+  pr._grupos = grupos;
+}
+
+async function prEjecutar(){
+  const motivo = (document.getElementById('prMotivo').value || '').trim();
+  const err = document.getElementById('prErr');
+  if(!motivo){ err.textContent = '⚠ Escribí un motivo.'; return; }
+  if(!document.getElementById('prRevise').checked){ err.textContent = '⚠ Marcá "Revisé la lista".'; return; }
+  const btn = document.getElementById('prBtnOk'); btn.disabled = true; btn.textContent = '⏳ Guardando…';
+  const g = pr.grado, grupos = pr._grupos || {};
+  const items = [];
+  ['promovido','egresado','repite'].forEach(acc => (grupos[acc] || []).forEach(a => items.push({ alumno_id: a.id, accion: acc, resumen: prFoto(a, g) })));
+  try {
+    const { data, error } = await sb.rpc('promocion_ejecutar', { p_ciclo: pr.ciclo, p_grado: prGDB(g), p_items: items, p_app: prApp.nombre });
+    if(error) throw error;
+    await prAuditar('PROMOCION', `${pr.ciclo} ${prGDB(g)}`, motivo, {
+      ciclo: pr.ciclo, grado: prGDB(g), hechos: data && data.hechos,
+      promovidos: (grupos.promovido || []).length, egresados: (grupos.egresado || []).length, repiten: (grupos.repite || []).length,
+      salteados: data && data.salteados
+    });
+    prCerrarModal();
+    const salt = (data && data.salteados) || [];
+    let msg = `✓ Promoción guardada: ${data ? data.hechos : 0} alumno(s).`;
+    if(salt.length) msg += `\n\nNo se tocaron ${salt.length}:\n` + salt.map(s => `· ${s.nombre || s.alumno_id}: ${s.motivo}`).join('\n');
+    alert(msg);
+    try { prApp.despues(items.map(i => ({ alumno_id: i.alumno_id, accion: i.accion, grado_destino: i.accion === 'promovido' ? prSig(g) : i.accion === 'repite' ? g : null }))
+                       .filter(i => !salt.some(s => s.alumno_id === i.alumno_id))); } catch(e){ console.warn(e); }
+    await prCargar(); prRender();
+  } catch(e){
+    btn.disabled = false; btn.textContent = '🎓 Confirmar promoción';
+    err.textContent = prEsFaltaTabla(e) ? '❌ Falta correr SQL_2_CREA_tabla_promociones_y_funciones.sql en Supabase.' : '❌ No se guardó nada: ' + (e.message || e);
+  }
+}
+
+async function prAuditar(operacion, registro, motivo, datos){
+  try {
+    const { data: u } = await sb.auth.getUser();
+    const uid = u && u.user ? u.user.id : null;
+    if(!uid) return;
+    const { error } = await sb.from('auditoria').insert({ tabla: 'promociones', operacion, registro_id: registro, usuario_id: uid,
+      app: prApp.nombre, motivo: motivo || '', datos_anterior: null, datos_nuevo: datos || null });
+    if(error) console.warn('⚠ auditoría promoción:', error.message);
+  } catch(e){ console.warn('⚠ auditoría promoción:', e.message); }
+}
+
+function prRenderHistorial(){
+  const el = document.getElementById('prHistorial');
+  if(!el) return;
+  if(!pr.promos.length){ el.innerHTML = `<div style="padding:8px;color:#6b7280;font-size:12px">Todavía no hay promociones en ${prE(pr.ciclo)}.</div>`; return; }
+  const filas = pr.promos.slice().sort((a,b) => String(b.created_at).localeCompare(String(a.created_at)));
+  const badge = a => a === 'promovido' ? ['#e3f1e8','#2e5e3f','Pasó'] : a === 'egresado' ? ['#e3ecf7','#1d3a5f','Egresó'] : ['#fdf0e0','#8a4b00','Repite'];
+  el.innerHTML = `<div style="overflow-x:auto;max-height:420px;overflow-y:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>
+    <th style="${PR_TH}">Fecha</th><th style="${PR_TH}">Alumno/a</th><th style="${PR_TH};text-align:center">De</th><th style="${PR_TH};text-align:center">A</th>
+    <th style="${PR_TH};text-align:center">Qué</th><th style="${PR_TH}">Hecho por</th><th style="${PR_TH}"></th></tr></thead><tbody>
+    ${filas.map(p => { const b = badge(p.accion); return `<tr>
+      <td style="${PR_TD};white-space:nowrap">${p.created_at ? new Date(p.created_at).toLocaleDateString('es-AR') : ''}</td>
+      <td style="${PR_TD}"><strong>${prE(p.alumno_nombre)}</strong></td>
+      <td style="${PR_TD};text-align:center">${prGUI(p.grado_origen)}</td>
+      <td style="${PR_TD};text-align:center">${p.accion === 'egresado' ? 'Egresado' : prGUI(p.grado_destino)}</td>
+      <td style="${PR_TD};text-align:center"><span style="background:${b[0]};color:${b[1]};padding:2px 8px;border-radius:10px;font-weight:700;font-size:11px">${b[2]}</span></td>
+      <td style="${PR_TD};font-size:11px;color:#55657a">${prE(p.hecho_por_nombre || '')}${p.app ? ' · ' + prE(p.app) : ''}</td>
+      <td style="${PR_TD};text-align:right;white-space:nowrap">
+        <button style="${prBtn('claro')};padding:3px 8px;font-size:11px" onclick="prVerFoto('${p.alumno_id}')">👁 Foto</button>
+        <button style="${prBtn('claro')};padding:3px 8px;font-size:11px;color:#a34434" onclick="prDeshacer(${Number(p.id)})">↩ Deshacer</button></td></tr>`; }).join('')}
+    </tbody></table></div>`;
+}
+
+async function prDeshacer(id){
+  const p = pr.promos.find(x => Number(x.id) === Number(id));
+  if(!p) return;
+  const que = p.accion === 'promovido' ? `vuelve a ${prGUI(p.grado_origen)}` : p.accion === 'egresado' ? `deja de ser egresado y vuelve a ${prGUI(p.grado_origen)} como activo` : 'se borra el registro de "repite"';
+  const motivo = prompt(`¿Deshacer la promoción de ${p.alumno_nombre}?\n\nEl alumno ${que}. Sus notas no cambian.\n\nEscribí el motivo:`);
+  if(motivo === null) return;
+  if(!motivo.trim()){ alert('Hace falta un motivo.'); return; }
+  try {
+    const { error } = await sb.rpc('promocion_deshacer', { p_id: Number(id) });
+    if(error) throw error;
+    await prAuditar('DESHACER_PROMOCION', `${p.ciclo} ${p.alumno_nombre}`, motivo.trim(), p);
+    try { prApp.despues([{ alumno_id: p.alumno_id, accion: 'deshacer', grado_destino: prGUI(p.grado_origen), nombre: p.alumno_nombre }]); } catch(e){ console.warn(e); }
+    await prCargar(); prRender();
+  } catch(e){ alert('❌ No se pudo deshacer: ' + (e.message || e)); }
+}
+
+// ── Guarda de egresados ───────────────────────────────────────────────────
+function prRenderEgresados(){
+  const el = document.getElementById('prEgresados');
+  if(!el) return;
+  if(pr.faltaSql){ el.innerHTML = '<div style="padding:8px;color:#6b7280;font-size:12px">Disponible después de correr el SQL 2.</div>'; return; }
+  const ciclos = [...new Set(pr.egresados.map(e => e.egreso_ciclo).filter(Boolean))].sort().reverse();
+  const f = (pr.egFiltro || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const lista = pr.egresados.filter(e => (!pr.egCiclo || e.egreso_ciclo === pr.egCiclo)
+    && (!f || String(e.nombre || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').includes(f)));
+  el.innerHTML = `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+      <input id="prEgBus" placeholder="🔎 Buscar egresado…" value="${prE(pr.egFiltro)}" oninput="pr.egFiltro=this.value;prRenderEgresadosTabla()" style="flex:1;min-width:180px;padding:6px 9px;border:1px solid #cfd8e3;border-radius:6px">
+      <select onchange="pr.egCiclo=this.value;prRenderEgresadosTabla()" style="padding:6px 8px;border:1px solid #cfd8e3;border-radius:6px">
+        <option value="">Todas las promociones</option>${ciclos.map(c => `<option${c === pr.egCiclo ? ' selected' : ''} value="${prE(c)}">Egresados ${prE(c)}</option>`).join('')}</select>
+      <button style="${prBtn('claro')}" onclick="prExportarListaEgresados()">⬇ Lista en Excel</button></div>
+    <div id="prEgTabla"></div>`;
+  prRenderEgresadosTabla(lista);
+}
+function prRenderEgresadosTabla(lista){
+  const el = document.getElementById('prEgTabla');
+  if(!el) return;
+  if(!lista){
+    const f = (pr.egFiltro || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    lista = pr.egresados.filter(e => (!pr.egCiclo || e.egreso_ciclo === pr.egCiclo)
+      && (!f || String(e.nombre || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').includes(f)));
+  }
+  if(!lista.length){ el.innerHTML = `<div style="padding:8px;color:#6b7280;font-size:12px">${pr.egresados.length ? 'Ningún egresado coincide.' : 'Todavía no hay egresados guardados.'}</div>`; return; }
+  el.innerHTML = `<div style="overflow-x:auto;max-height:420px;overflow-y:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>
+    <th style="${PR_TH}">Alumno/a</th><th style="${PR_TH};text-align:center">Egresó</th><th style="${PR_TH};text-align:center">Último grado</th><th style="${PR_TH}"></th></tr></thead><tbody>
+    ${lista.map(e => `<tr><td style="${PR_TD}"><strong>${prE(e.nombre)}</strong></td>
+      <td style="${PR_TD};text-align:center">${prE(e.egreso_ciclo || '—')}</td><td style="${PR_TD};text-align:center">${prGUI(e.grado)}</td>
+      <td style="${PR_TD};text-align:right;white-space:nowrap">
+        <button style="${prBtn('claro')};padding:3px 8px;font-size:11px" onclick="prVerFoto('${e.id}')">👁 Ver</button>
+        <button style="${prBtn('azul')};padding:3px 8px;font-size:11px" onclick="prExportarAlumno('${e.id}')">⬇ Historial Excel</button></td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+// Fotos del año guardadas en cada promoción del alumno (todos los ciclos)
+async function prVerFoto(alId){
+  prModal('<div style="padding:10px">⏳ Cargando…</div>', 820);
+  try {
+    const { data, error } = await sb.from('promociones').select('ciclo, grado_origen, grado_destino, accion, resumen, alumno_nombre, hecho_por_nombre, created_at')
+      .eq('alumno_id', alId).order('ciclo', { ascending: true });
+    if(error) throw error;
+    const nombre = (data && data[0] && data[0].alumno_nombre) || (pr.egresados.find(e => e.id === alId) || pr.alumnos.find(a => a.id === alId) || {}).nombre || '';
+    let h = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h3 style="margin:0;color:#1d3a5f">📚 ${prE(nombre)}</h3>
+      <button style="${prBtn('claro')}" onclick="prCerrarModal()">✕</button></div>`;
+    if(!data || !data.length) h += '<p style="font-size:13px;color:#6b7280">No tiene promociones guardadas.</p>';
+    (data || []).forEach(p => {
+      const r = p.resumen || {};
+      const cv = r.convivencia || {};
+      const acc = p.accion === 'promovido' ? `pasó a ${prGUI(p.grado_destino)}` : p.accion === 'egresado' ? 'egresó' : 'repite';
+      h += `<div style="border:1px solid #dde5e9;border-radius:8px;padding:10px;margin-bottom:10px">
+        <div style="font-weight:700;color:#1d3a5f;margin-bottom:6px">Ciclo ${prE(p.ciclo)} · ${prGUI(p.grado_origen)} · ${acc}
+          <span style="font-weight:400;font-size:11px;color:#6b7280">· ${prE(p.hecho_por_nombre || '')}</span></div>`;
+      if((r.notas || []).length){
+        h += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>
+          ${['Materia','1°P','2°P','Int.','C. Final','Acred.','Anual','Estado'].map((c,i) => `<th style="${PR_TH}${i ? ';text-align:center' : ''}">${c}</th>`).join('')}</tr></thead><tbody>
+          ${r.notas.map(n => `<tr><td style="${PR_TD}">${prE(n.materia)}</td>${['p1','p2','int','cf','acred','anual'].map(k => `<td style="${PR_TD};text-align:center">${prFmt(n[k])}</td>`).join('')}
+            <td style="${PR_TD};text-align:center;font-size:11px">${prE(n.estado || '')}</td></tr>`).join('')}
+          </tbody></table></div>
+          <div style="font-size:12px;margin-top:6px"><strong>Promedio anual:</strong> ${prFmt(r.promedio_anual)}</div>`;
+      } else h += '<div style="font-size:12px;color:#6b7280">Sin notas en la foto.</div>';
+      h += `<div style="font-size:12px;margin-top:4px"><strong>Convivencia:</strong> ${cv.llamados || 0} llamado(s) · ${prE(cv.valoracion || '—')} · ${cv.reconocimientos || 0} reconocimiento(s)
+        · <strong>Anecdotario:</strong> ${(r.anecdotario || {}).registros || 0} registro(s)</div></div>`;
+    });
+    h += `<div style="display:flex;justify-content:flex-end;gap:8px"><button style="${prBtn('azul')}" onclick="prExportarAlumno('${alId}')">⬇ Historial completo en Excel</button></div>`;
+    prModal(h, 820);
+  } catch(e){ prModal(`<p>❌ ${prE(e.message || e)}</p><button style="${prBtn('claro')}" onclick="prCerrarModal()">Cerrar</button>`); }
+}
+
+function prHoja(wb, nombre, filas, avisoError){
+  const XL = window.XLSX;
+  const datos = avisoError ? [['No se pudo leer: ' + avisoError]] : (filas.length ? filas : [['Sin registros']]);
+  const ws = XL.utils.aoa_to_sheet(datos);
+  if(datos[0]) ws['!cols'] = datos[0].map((_, i) => ({ wch: i === 0 ? 14 : 18 }));
+  XL.utils.book_append_sheet(wb, ws, nombre);
+}
+
+// Exporta TODO el historial guardado de un alumno (todos los años) a Excel
+async function prExportarAlumno(alId){
+  if(!window.XLSX){ alert('No se cargó la librería de Excel. Revisá la conexión y recargá.'); return; }
+  const XL = window.XLSX;
+  const leer = async (fn) => { try { return { filas: await fn(), err: null }; } catch(e){ return { filas: [], err: e.message || String(e) }; } };
+  const f = q => q.eq('alumno_id', alId);
+  const [al, promos, notas, cierres, regs, recs, anec] = await Promise.all([
+    leer(async () => { const { data, error } = await sb.from('alumnos').select('id, nombre, grado, activo, egresado, egreso_ciclo').eq('id', alId).maybeSingle(); if(error) throw error; return data ? [data] : []; }),
+    leer(() => prLeer('promociones', 'ciclo, grado_origen, grado_destino, accion, resumen, hecho_por_nombre, created_at', f, ['ciclo'])),
+    leer(() => prLeer('notas', 'id, evaluacion_id, nota, ausente', f, ['id'])),
+    leer(() => prLeer('v_cierres_periodo', 'materia, grado, ano_escolar, p1, p2, intensificacion, calificacion_final, acreditacion, estado', f, ['ano_escolar','materia'])),
+    leer(() => prLeer('registros', 'id, fecha, ano_escolar, periodo, cat, texto, gravedad, aspecto, equiv, docente_nombre', f, ['fecha','id'])),
+    leer(() => prLeer('reconocimientos', 'id, fecha, ano_escolar, periodo, virtud_nombre, ejemplo, detalle, docente_nombre', f, ['fecha','id'])),
+    leer(() => prLeer('anecdotario', 'id, fecha_hora, alumno_grado, lugar, tipo, descripcion, interpretacion, accion, docente_nombre', f, ['fecha_hora','id']))
+  ]);
+  let evs = { filas: [], err: null };
+  const evIds = [...new Set(notas.filas.map(n => n.evaluacion_id).filter(Boolean))];
+  if(evIds.length) evs = await leer(() => prLeerEn('evaluaciones', 'id, materia, grado, periodo, tipo, descripcion, fecha, ano_escolar', 'id', evIds));
+  const evPorId = {}; evs.filas.forEach(e => { evPorId[e.id] = e; });
+  const a = al.filas[0] || {};
+  const nombre = a.nombre || (pr.egresados.find(e => e.id === alId) || {}).nombre || 'alumno';
+
+  const wb = XL.utils.book_new();
+  prHoja(wb, 'Ficha', [
+    ['HISTORIAL ESCOLAR — Colegio FASTA Juan Pablo II · Nivel Primario'], [],
+    ['Alumno/a', nombre], ['Último grado', prGUI(a.grado)], ['Situación', a.egresado ? 'Egresado' : a.activo ? 'Activo' : 'Inactivo'],
+    ['Ciclo de egreso', a.egreso_ciclo || '—'], ['Exportado', new Date().toLocaleString('es-AR')], ['Desde', prApp.nombre], [],
+    ['Nota', 'Los casos del SOE no se incluyen por ser confidenciales. Se consultan en la APP SOE.']
+  ]);
+  const res = [['Ciclo','Grado','Resultado','Materia','1°P','2°P','Int.','C. Final','Acred.','Anual','Estado']];
+  const conv = [['Ciclo','Grado','Llamados','Valoración','Faltas','Reconocimientos','Registros anecdotario','Promedio anual']];
+  promos.filas.forEach(p => {
+    const r = p.resumen || {};
+    const acc = p.accion === 'promovido' ? 'Promovido a ' + prGUI(p.grado_destino) : p.accion === 'egresado' ? 'Egresado' : 'Repite';
+    (r.notas || []).forEach(n => res.push([p.ciclo, prGUI(p.grado_origen), acc, n.materia, n.p1, n.p2, n.int, n.cf, n.acred, n.anual, n.estado || '']));
+    if(!(r.notas || []).length) res.push([p.ciclo, prGUI(p.grado_origen), acc, '(sin notas en la foto)']);
+    const cv = r.convivencia || {};
+    conv.push([p.ciclo, prGUI(p.grado_origen), cv.llamados || 0, cv.valoracion || '', cv.faltas || 0, cv.reconocimientos || 0, (r.anecdotario || {}).registros || 0, r.promedio_anual]);
+  });
+  prHoja(wb, 'Resumen por año', res, promos.err);
+  prHoja(wb, 'Convivencia por año', conv, promos.err);
+  prHoja(wb, 'Cierres', [['Año','Grado','Materia','1°P','2°P','Int.','C. Final','Acred.','Estado']].concat(
+    cierres.filas.map(c => [c.ano_escolar, prGUI(c.grado), c.materia, c.p1, c.p2, c.intensificacion, c.calificacion_final, c.acreditacion, c.estado]))
+    , cierres.err);
+  const filasNotas = notas.filas.map(n => { const e = evPorId[n.evaluacion_id] || {}; return [e.ano_escolar || '', prGUI(e.grado), e.materia || '', e.periodo || '', e.tipo || '', e.descripcion || '', e.fecha || '', n.ausente ? 'Ausente' : n.nota]; })
+    .sort((x, y) => String(x[0]).localeCompare(String(y[0])) || String(x[2]).localeCompare(String(y[2]), 'es') || String(x[6]).localeCompare(String(y[6])));
+  prHoja(wb, 'Notas detalle', [['Año','Grado','Materia','Período','Tipo','Descripción','Fecha','Nota']].concat(filasNotas), notas.err || evs.err);
+  prHoja(wb, 'Llamados', [['Fecha','Año','Período','Categoría','Detalle','Gravedad','Aspecto','Llamados','Docente']].concat(
+    regs.filas.map(r => [r.fecha, r.ano_escolar, r.periodo, r.cat, r.texto, r.gravedad, r.aspecto, r.equiv, r.docente_nombre])), regs.err);
+  prHoja(wb, 'Reconocimientos', [['Fecha','Año','Período','Virtud','Ejemplo','Detalle','Docente']].concat(
+    recs.filas.map(r => [r.fecha, r.ano_escolar, r.periodo, r.virtud_nombre, r.ejemplo, r.detalle, r.docente_nombre])), recs.err);
+  prHoja(wb, 'Anecdotario', [['Fecha y hora','Grado','Lugar','Tipo','Hecho','Interpretación','Acción','Docente']].concat(
+    anec.filas.map(r => [r.fecha_hora ? new Date(r.fecha_hora).toLocaleString('es-AR') : '', prGUI(r.alumno_grado), r.lugar, r.tipo, r.descripcion, r.interpretacion, r.accion, r.docente_nombre])), anec.err);
+  const archivo = 'Historial_' + String(nombre).replace(/[^\wÁÉÍÓÚÑáéíóúñ]+/g, '_').replace(/^_|_$/g, '') + '.xlsx';
+  XL.writeFile(wb, archivo);
+  prAuditar('EXPORT', 'historial ' + nombre, 'Exportación de historial de alumno', { alumno_id: alId });
+}
+
+function prExportarListaEgresados(){
+  if(!window.XLSX){ alert('No se cargó la librería de Excel.'); return; }
+  const XL = window.XLSX;
+  const lista = pr.egresados.filter(e => !pr.egCiclo || e.egreso_ciclo === pr.egCiclo);
+  const wb = XL.utils.book_new();
+  prHoja(wb, 'Egresados', [['Alumno/a','Ciclo de egreso','Último grado']].concat(lista.map(e => [e.nombre, e.egreso_ciclo, prGUI(e.grado)])));
+  XL.writeFile(wb, 'Egresados' + (pr.egCiclo ? '_' + pr.egCiclo : '') + '.xlsx');
+}
+
+// ── Adaptador Panel Dirección para el módulo de promoción ─────────────────
+// Notas con el mismo cálculo que el GEI (bloque ng*).
+const prApp = {
+  nombre: 'panel-direccion',
+  puedo: () => !!usuarioActual && ['admin','direccion','coordinador','desarrollador'].includes(usuarioActual.rol),
+  notas: (alId, gUI) => {
+    const gDB = gradoADB(gUI), gk = ngGrado(gDB);
+    const base = (datos.materias || []).filter(m => ngGrado(m.grado) === gk).map(m => m.nombre);
+    const mats = [...new Set(base.concat(ngMateriasAlumno(NG, alId, gDB)))].sort((a,b) => a.localeCompare(b, 'es'));
+    return mats.map(m => ({
+      materia: m,
+      p1: ngPromPer(NG, alId, m, gDB, 'Primer Período'),
+      p2: ngPromPer(NG, alId, m, gDB, 'Segundo Período'),
+      int: ngPromPer(NG, alId, m, gDB, 'Intensificación'),
+      cf: ngPromPer(NG, alId, m, gDB, 'Calificación Final'),
+      acred: ngPromPer(NG, alId, m, gDB, 'Acreditación'),
+      anual: ngAnual(NG, alId, m, gDB),
+      estado: ngEstado(NG, alId, m, gDB)
+    })).filter(f => [f.p1, f.p2, f.int, f.cf, f.acred].some(v => v !== null && v !== undefined));
+  },
+  // Después de promover: actualizar los alumnos del panel sin recargar todo
+  despues: async (cambios) => {
+    if(cambios.some(c => c.accion === 'deshacer')){
+      const { data } = await sb.from('alumnos').select('id, nombre, grado, nivel, activo, ano_escolar_actual, tiene_cud, tiene_dai, tiene_ppi').eq('activo', true);
+      if(data) datos.alumnos = data.map(a => ({ ...a, grado: gradoAUI(a.grado) }));
+      return;
+    }
+    cambios.forEach(c => {
+      const i = datos.alumnos.findIndex(a => a.id === c.alumno_id);
+      if(i < 0) return;
+      if(c.accion === 'promovido' && c.grado_destino) datos.alumnos[i].grado = c.grado_destino;
+      if(c.accion === 'egresado') datos.alumnos.splice(i, 1);
+    });
+  }
+};
 
 // ════════════════════════════════════════════════════════════════════════════
 // NOTAS DEL ASISTENTE DOCENTE GEI (v2026-12-13)

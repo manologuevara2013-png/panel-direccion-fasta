@@ -2789,11 +2789,11 @@ async function _anomCargarTecnico(){
   // Query a auth.users para logins
   let loginsHtml = '<span style="color:#f87171">No accesible desde el cliente</span>';
   try {
-    const { data: loginsData, error: le } = await sb.rpc('anoms_debug_logins').select();
+    const { data: loginsData, error: le } = await sb.rpc('anoms_debug_logins');
     if(!le && loginsData){
       loginsHtml = JSON.stringify(loginsData, null, 2);
-    } else {
-      loginsHtml = '<span style="color:#fbbf24">Requiere una función RPC server-side (ver más abajo).</span>';
+    } else if(le){
+      loginsHtml = '<span style="color:#fbbf24">' + (le.message || 'Error RPC') + '</span>';
     }
   } catch(e){
     loginsHtml = '<span style="color:#f87171">' + e.message + '</span>';
@@ -2802,9 +2802,10 @@ async function _anomCargarTecnico(){
   // Estado de los triggers
   let trgHtml = '';
   try {
-    const { data: trgData } = await sb.rpc('anoms_debug_triggers').select();
-    if(trgData) trgHtml = JSON.stringify(trgData, null, 2);
-    else trgHtml = '<span style="color:#fbbf24">Función RPC anoms_debug_triggers no creada todavía.</span>';
+    const { data: trgData, error: te } = await sb.rpc('anoms_debug_triggers');
+    if(!te && trgData) trgHtml = JSON.stringify(trgData, null, 2);
+    else if(te) trgHtml = '<span style="color:#fbbf24">' + (te.message || 'Error RPC') + '</span>';
+    else trgHtml = '<span style="color:#fbbf24">Sin triggers encontrados.</span>';
   } catch(e){
     trgHtml = '<span style="color:#f87171">' + e.message + '</span>';
   }
@@ -2828,10 +2829,6 @@ ${trgHtml}
 <strong style="color:#8a5baa">📄 ÚLTIMA FILA DE AUDITORÍA (raw JSON):</strong>
 <pre style="background:#0f1115;padding:10px;border-radius:4px;overflow-x:auto;color:#d1d5db;margin:4px 0 0">${escH(ultimaJson)}</pre>
 
-<div style="margin-top:14px;padding:10px;background:#2a1d24;border-left:3px solid #c9850a;border-radius:4px;color:#fbbf24;font-size:11px">
-⚠️ Para que las queries de logins y triggers funcionen, hay que crear 2 funciones RPC en Supabase.
-Decime si querés que te pase el SQL para habilitarlas.
-</div>
   `;
 }
 

@@ -2542,243 +2542,297 @@ function renderAnecLista(){
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// TAB ANOMALÍAS (v2026-12-16)
-// Lee public.auditoria y arma 6 tarjetas de alertas y actividad reciente.
-// Los triggers automáticos AFTER INSERT se activaron el 16/12/2026 sobre
-// notas, evaluaciones, registros y reconocimientos. Antes de esa fecha solo
-// se registran las acciones con motivo (correcciones y eliminaciones).
+// TAB ANOMALÍAS (v2026-12-16 · rediseño)
+// Línea de tiempo única con badges, banner solo si hay alertas, filtros en vivo
+// y Modo Técnico visible solo para rol admin/desarrollador.
 // ═══════════════════════════════════════════════════════════════════════════
+
+// Estado local del tab (para re-render con filtros sin volver a consultar)
+let _anoms = { audit: [], loaded: false, filtros: { rango: '24h', usuario: '', tipo: '', tabla: '', busq: '' }, modoTecnico: false };
 async function renderAnomalias(){
   const cont = document.getElementById('tab-anomalias');
   if(!cont) return;
-  cont.innerHTML = '<div style="padding:20px;color:#6b7280">⏳ Cargando auditoría…</div>';
 
-  // 1) Traer últimas 2000 filas de auditoría
-  const { data: audit, error } = await sb.from('auditoria')
-    .select('id, fecha, tabla, operacion, registro_id, usuario_id, app, motivo')
-    .order('fecha', { ascending: false })
-    .limit(2000);
-
-  if(error){
-    cont.innerHTML = '<div class="soon"><div class="big">⛔</div><h3>No se pudo leer la auditoría</h3><p style="font-size:12px;margin-top:8px;color:#a34434">' + error.message + '</p></div>';
-    return;
+  // 1) Cargar datos solo la primera vez (o al refrescar manualmente)
+  if(!_anoms.loaded){
+    cont.innerHTML = '<div style="padding:20px;color:#6b7280">⏳ Cargando auditoría…</div>';
+    const { data: audit, error } = await sb.from('auditoria')
+      .select('id, fecha, tabla, operacion, registro_id, usuario_id, app, motivo')
+      .order('fecha', { ascending: false })
+      .limit(5000);
+    if(error){
+      cont.innerHTML = '<div class="soon"><div class="big">⛔</div><h3>No se pudo leer la auditoría</h3><p style="font-size:12px;margin-top:8px;color:#a34434">' + error.message + '</p></div>';
+      return;
+    }
+    _anoms.audit = audit || [];
+    _anoms.loaded = true;
+    if(!datos || !datos.usuarios || !datos.usuarios.length){
+      const { data: us } = await sb.from('usuarios').select('id, email, nombre, rol');
+      if(!datos) window.datos = {};
+      datos.usuarios = us || [];
+    }
   }
 
-  // 2) Resolver nombres de usuarios (si no están cargados, los traemos)
-  if(!datos || !datos.usuarios || !datos.usuarios.length){
-    const { data: us } = await sb.from('usuarios').select('id, email, nombre, rol');
-    if(!datos) window.datos = {};
-    datos.usuarios = us || [];
-  }
-  const userMap = new Map((datos.usuarios || []).map(u => [u.id, (u.nombre || u.email || '').trim()]));
-  const nombreUsuario = (uid) => userMap.get(uid) || (uid ? ('usuario ' + uid.slice(0,8)) : 'sin usuario');
+  _anoms.esTecnico = usuarioActual && ['admin','desarrollador'].includes(usuarioActual.rol);
+  _anomRender();
+}
 
-  // 3) Ventanas de tiempo
+async function _anomRefrescar(){
+  _anoms.loaded = false;
+  await renderAnomalias();
+}
+
+function _anomFiltro(campo, valor){
+  _anoms.filtros[campo] = valor;
+  _anomRender();
+}
+
+function _anomToggleTecnico(){
+  _anoms.modoTecnico = !_anoms.modoTecnico;
+  _anomRender();
+}
+
+// Render puro, sin IO. Usa _anoms.audit y _anoms.filtros.
+function _anomRender(){
+  const cont = document.getElementById('tab-anomalias');
+  if(!cont) return;
+  const audit = _anoms.audit;
+  const f = _anoms.filtros;
+  const userMap = new Map((datos.usuarios || []).map(u => [u.id, { nombre: (u.nombre||u.email||'').trim(), rol: u.rol }]));
+  const nombreUsuario = (uid) => (userMap.get(uid)||{}).nombre || (uid ? ('usuario '+uid.slice(0,8)) : '—');
   const ahora = new Date();
-  const hace24h = new Date(ahora.getTime() - 24*3600*1000);
-  const hace7dias = new Date(ahora.getTime() - 7*24*3600*1000);
-  const fmtFecha = (f) => {
-    try { return new Date(f).toLocaleString('es-AR', {dateStyle:'short', timeStyle:'short'}); }
-    catch(e){ return f; }
-  };
-
-  // 4) Calcular las 6 vistas
-  const ultimas = audit.slice(0, 20);
-
-  const fuera = audit.filter(a => {
+  const rangos = { '24h': 24*3600*1000, '7d': 7*24*3600*1000, '30d': 30*24*3600*1000, 'todo': Infinity };
+  const desde = new Date(ahora.getTime() - (rangos[f.rango] || rangos['24h']));
+  const esFuera = (a) => {
     if(!a.fecha) return false;
-    const d = new Date(a.fecha);
-    const h = d.getHours();
-    const w = d.getDay();
+    const d = new Date(a.fecha); const h = d.getHours(); const w = d.getDay();
     return (h >= 22 || h < 6 || w === 0 || w === 6);
-  }).slice(0, 20);
+  };
+  const tieneMotivo = (a) => a.motivo && a.app !== 'trigger_auto';
+  const fmtFecha = (fe) => { try { return new Date(fe).toLocaleString('es-AR', {dateStyle:'short', timeStyle:'short'}); } catch(e){ return fe; } };
+  const fmtHora = (fe) => { try { return new Date(fe).toLocaleTimeString('es-AR', {hour:'2-digit', minute:'2-digit'}); } catch(e){ return fe; } };
 
+  // Filtrado por rango primero (para los contadores)
+  const enRango = audit.filter(a => a.fecha && new Date(a.fecha) >= desde);
+
+  // Aplicar otros filtros sobre enRango para la línea de tiempo
+  const matchTipo = (a) => {
+    if(!f.tipo) return true;
+    if(f.tipo === 'correccion') return tieneMotivo(a);
+    if(f.tipo === 'eliminacion') return a.operacion === 'DELETE';
+    if(f.tipo === 'fuera_horario') return esFuera(a);
+    if(f.tipo === 'alta') return a.operacion === 'INSERT' && !tieneMotivo(a);
+    return true;
+  };
+  const matchBusq = (a) => {
+    if(!f.busq) return true;
+    const q = f.busq.toLowerCase();
+    return (a.tabla||'').toLowerCase().includes(q)
+        || (a.motivo||'').toLowerCase().includes(q)
+        || nombreUsuario(a.usuario_id).toLowerCase().includes(q)
+        || (a.registro_id||'').toLowerCase().includes(q);
+  };
+  const filtrados = enRango.filter(a =>
+    (!f.usuario || a.usuario_id === f.usuario)
+    && (!f.tabla || a.tabla === f.tabla)
+    && matchTipo(a)
+    && matchBusq(a)
+  );
+
+  // Contadores sobre enRango (no afectados por otros filtros)
+  const ultimas24h = audit.filter(a => a.fecha && new Date(a.fecha) >= new Date(ahora.getTime() - 24*3600*1000));
+  const nHoy = ultimas24h.length;
+  const nFuera24 = ultimas24h.filter(esFuera).length;
+  const nDel24 = ultimas24h.filter(a => a.operacion === 'DELETE').length;
+  const nMotivo24 = ultimas24h.filter(tieneMotivo).length;
+
+  // Detectar alertas reales
   const porUserCount = {};
-  audit.filter(a => a.fecha && new Date(a.fecha) >= hace24h).forEach(a => {
-    porUserCount[a.usuario_id] = (porUserCount[a.usuario_id] || 0) + 1;
+  ultimas24h.forEach(a => { porUserCount[a.usuario_id] = (porUserCount[a.usuario_id]||0)+1; });
+  const alertas = [];
+  Object.entries(porUserCount).forEach(([uid, c]) => {
+    if(c > 100) alertas.push({ nivel:'rojo', texto:`${nombreUsuario(uid)} hizo ${c} acciones en 24h — revisar si es carga normal o scraping.` });
+    else if(c > 50) alertas.push({ nivel:'amarillo', texto:`${nombreUsuario(uid)} hizo ${c} acciones en 24h — volumen alto pero aceptable.` });
   });
-  const highVolume = Object.entries(porUserCount)
-    .filter(([uid, c]) => c > 50)
-    .sort((a,b) => b[1] - a[1]);
-
-  const conMotivo = audit.filter(a => a.motivo && a.app !== 'trigger_auto').slice(0, 20);
-
-  const eliminaciones = audit.filter(a => a.operacion === 'DELETE').slice(0, 20);
-
-  const porUserSemanal = {};
-  audit.filter(a => a.fecha && new Date(a.fecha) >= hace7dias).forEach(a => {
-    const k = a.usuario_id || '__sin__';
-    if(!porUserSemanal[k]) porUserSemanal[k] = { total:0, tablas:{} };
-    porUserSemanal[k].total += 1;
-    porUserSemanal[k].tablas[a.tabla] = (porUserSemanal[k].tablas[a.tabla] || 0) + 1;
+  if(nDel24 >= 3) alertas.push({ nivel:'rojo', texto:`Hubo ${nDel24} eliminaciones en 24h — verificar quién las hizo y por qué.` });
+  const fuera24Usuarios = {};
+  ultimas24h.filter(esFuera).forEach(a => { fuera24Usuarios[a.usuario_id] = (fuera24Usuarios[a.usuario_id]||0)+1; });
+  Object.entries(fuera24Usuarios).forEach(([uid, c]) => {
+    if(c >= 5) alertas.push({ nivel:'amarillo', texto:`${nombreUsuario(uid)} tuvo ${c} acciones fuera de horario en 24h.` });
   });
-  const resumenEntries = Object.entries(porUserSemanal).sort((a,b) => b[1].total - a[1].total);
 
-  // 5) Render
-  const CARD_BASE = 'background:white;border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:14px';
-  const borderCol = (nivel) => nivel==='rojo' ? '#a34434' : nivel==='amarillo' ? '#c9850a' : '#2e5e3f';
+  // Opciones de filtros
+  const usuariosUnicos = [...new Map(audit.map(a => [a.usuario_id, nombreUsuario(a.usuario_id)])).entries()]
+    .filter(([uid]) => uid)
+    .sort((a,b) => a[1].localeCompare(b[1]));
+  const tablasUnicas = [...new Set(audit.map(a => a.tabla).filter(Boolean))].sort();
 
-  let html = `<div style="padding:16px">
-    <h2 style="margin:0 0 8px;font-size:20px;font-weight:700">⚠️ Panel de Anomalías</h2>
-    <p style="font-size:12px;color:#6b7280;margin-bottom:16px;max-width:780px">
-      Lee la tabla <code>public.auditoria</code>. Los triggers automáticos se activaron el <strong>16/12/2026</strong>:
-      antes de esa fecha solo verás correcciones y eliminaciones hechas con motivo explícito.
-      Desde hoy, cada alta de nota, evaluación, llamado o reconocimiento queda registrada automáticamente.
-    </p>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px">`;
-
-  // CARD 1: Totales
-  html += `<div style="${CARD_BASE}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">📊</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Totales</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">De las últimas ${audit.length} acciones</p></div>
+  // ========= RENDER =========
+  const BORDER = '#e5e7eb';
+  let html = `<div style="padding:16px;max-width:1200px;margin:0 auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0;font-size:20px;font-weight:700">⚠️ Panel de Anomalías</h2>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span style="font-size:11px;color:#6b7280">Actualizado: ${fmtFecha(new Date())}</span>
+        <button onclick="_anomRefrescar()" style="padding:5px 12px;border:1px solid ${BORDER};border-radius:6px;background:white;cursor:pointer;font-size:12px">🔄 Refrescar</button>
+        ${_anoms.esTecnico ? `<button onclick="_anomToggleTecnico()" style="padding:5px 12px;border:1px solid ${_anoms.modoTecnico?'#4a2862':BORDER};border-radius:6px;background:${_anoms.modoTecnico?'#4a2862':'white'};color:${_anoms.modoTecnico?'white':'#374151'};cursor:pointer;font-size:12px">🔧 Modo técnico</button>` : ''}
+      </div>
     </div>
-    <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.8">
-      <li>Filas cargadas: <strong>${audit.length}${audit.length===2000?'+ (tope)':''}</strong></li>
-      <li>Últimas 24 horas: <strong>${audit.filter(a=>a.fecha && new Date(a.fecha)>=hace24h).length}</strong></li>
-      <li>Últimos 7 días: <strong>${audit.filter(a=>a.fecha && new Date(a.fecha)>=hace7dias).length}</strong></li>
-      <li>Fuera de horario: <strong>${fuera.length}</strong></li>
-      <li>Con motivo escrito: <strong>${conMotivo.length}</strong></li>
-      <li>Eliminaciones: <strong>${eliminaciones.length}</strong></li>
-    </ul>
+    <p style="font-size:11.5px;color:#6b7280;margin:0 0 14px">Línea de tiempo única de todo lo que pasa en la plataforma. Los triggers automáticos arrancaron el 16/12/2026.</p>
+  `;
+
+  // Banner de alertas
+  if(alertas.length){
+    const nivelMax = alertas.some(a => a.nivel === 'rojo') ? 'rojo' : 'amarillo';
+    const bg = nivelMax === 'rojo' ? '#fdecea' : '#fff8e6';
+    const bor = nivelMax === 'rojo' ? '#a34434' : '#c9850a';
+    const emo = nivelMax === 'rojo' ? '🔴' : '⚠️';
+    html += `<div style="background:${bg};border-left:4px solid ${bor};padding:12px 16px;border-radius:6px;margin-bottom:14px">
+      <div style="font-weight:700;color:${bor};margin-bottom:6px">${emo} ${alertas.length} alerta${alertas.length>1?'s':''} para revisar</div>
+      <ul style="margin:0;padding-left:20px;font-size:12.5px;line-height:1.6">
+        ${alertas.map(a => `<li>${escH(a.texto)}</li>`).join('')}
+      </ul>
+    </div>`;
+  }
+
+  // Resumen compacto
+  html += `<div style="background:#f6f3fa;border:1px solid #d9cce6;border-radius:6px;padding:10px 14px;margin-bottom:14px;display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px">
+    <div><strong>Últimas 24h:</strong> ${nHoy} acciones</div>
+    <div>🗑️ Eliminaciones: <strong>${nDel24}</strong></div>
+    <div>🌙 Fuera de horario: <strong>${nFuera24}</strong></div>
+    <div>📝 Con motivo: <strong>${nMotivo24}</strong></div>
+    <div>📊 Base cargada: <strong>${audit.length}${audit.length===5000?'+ (tope)':''}</strong> filas</div>
   </div>`;
 
-  // CARD 2: Últimas 20 acciones
-  html += `<div style="${CARD_BASE}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">🕐</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Últimas 20 acciones</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">Toda la actividad más reciente</p></div>
+  // Filtros
+  html += `<div style="background:white;border:1px solid ${BORDER};border-radius:6px;padding:10px 14px;margin-bottom:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12px">
+    <label style="color:#6b7280">📅 Rango:
+      <select onchange="_anomFiltro('rango', this.value)" style="margin-left:4px;padding:3px 6px;border:1px solid ${BORDER};border-radius:4px;font-size:12px">
+        <option value="24h" ${f.rango==='24h'?'selected':''}>24 horas</option>
+        <option value="7d" ${f.rango==='7d'?'selected':''}>7 días</option>
+        <option value="30d" ${f.rango==='30d'?'selected':''}>30 días</option>
+        <option value="todo" ${f.rango==='todo'?'selected':''}>Todo</option>
+      </select>
+    </label>
+    <label style="color:#6b7280">👤 Usuario:
+      <select onchange="_anomFiltro('usuario', this.value)" style="margin-left:4px;padding:3px 6px;border:1px solid ${BORDER};border-radius:4px;font-size:12px">
+        <option value="">Todos</option>
+        ${usuariosUnicos.map(([uid, n]) => `<option value="${uid}" ${f.usuario===uid?'selected':''}>${escH(n)}</option>`).join('')}
+      </select>
+    </label>
+    <label style="color:#6b7280">📑 Tabla:
+      <select onchange="_anomFiltro('tabla', this.value)" style="margin-left:4px;padding:3px 6px;border:1px solid ${BORDER};border-radius:4px;font-size:12px">
+        <option value="">Todas</option>
+        ${tablasUnicas.map(t => `<option value="${t}" ${f.tabla===t?'selected':''}>${t}</option>`).join('')}
+      </select>
+    </label>
+    <label style="color:#6b7280">🏷 Tipo:
+      <select onchange="_anomFiltro('tipo', this.value)" style="margin-left:4px;padding:3px 6px;border:1px solid ${BORDER};border-radius:4px;font-size:12px">
+        <option value="">Todos</option>
+        <option value="alta" ${f.tipo==='alta'?'selected':''}>Altas (INSERT)</option>
+        <option value="correccion" ${f.tipo==='correccion'?'selected':''}>Correcciones con motivo</option>
+        <option value="eliminacion" ${f.tipo==='eliminacion'?'selected':''}>Eliminaciones</option>
+        <option value="fuera_horario" ${f.tipo==='fuera_horario'?'selected':''}>Fuera de horario</option>
+      </select>
+    </label>
+    <input type="text" placeholder="🔍 Buscar..." value="${escH(f.busq)}" oninput="_anomFiltro('busq', this.value)" style="padding:4px 8px;border:1px solid ${BORDER};border-radius:4px;font-size:12px;flex:1;min-width:140px">
+  </div>`;
+
+  // Línea de tiempo
+  html += `<div style="background:white;border:1px solid ${BORDER};border-radius:6px;overflow:hidden">
+    <div style="padding:10px 14px;background:#f9fafb;border-bottom:1px solid ${BORDER};font-size:12px;color:#374151;font-weight:600">
+      Actividad (${filtrados.length} ${filtrados.length===1?'resultado':'resultados'})
     </div>
-    <div style="max-height:280px;overflow-y:auto;font-size:11.5px">`;
-  if(!ultimas.length){
-    html += '<p style="color:#6b7280;font-style:italic">Sin actividad en auditoría todavía.</p>';
+    <div style="max-height:600px;overflow-y:auto">`;
+  if(!filtrados.length){
+    html += '<div style="padding:30px;text-align:center;color:#6b7280;font-style:italic">No hay registros que coincidan con los filtros.</div>';
   } else {
-    ultimas.forEach(a => {
-      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
-        <strong>${a.tabla||'—'}</strong> · ${a.operacion||'—'} · ${escH(nombreUsuario(a.usuario_id))}
-        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
-        ${a.motivo ? `<br><span style="color:#374151">📝 ${escH(a.motivo)}</span>` : ''}
+    filtrados.slice(0, 500).forEach(a => {
+      const badges = [];
+      if(a.operacion === 'DELETE') badges.push({e:'🗑️', t:'eliminación', c:'#fdecea', bc:'#a34434'});
+      if(tieneMotivo(a)) badges.push({e:'📝', t:'con motivo', c:'#f6f3fa', bc:'#6a3b8a'});
+      if(esFuera(a)) badges.push({e:'🌙', t:'fuera horario', c:'#fff8e6', bc:'#c9850a'});
+      if(a.app === 'trigger_auto') badges.push({e:'⚙️', t:'auto', c:'#eef2f7', bc:'#5a6b74'});
+      html += `<div style="padding:10px 14px;border-bottom:1px solid #f0f0f0;font-size:12.5px;display:flex;gap:10px;align-items:flex-start">
+        <div style="min-width:70px;color:#6b7280;font-variant-numeric:tabular-nums">${fmtHora(a.fecha)}<br><span style="font-size:10px">${(new Date(a.fecha).toLocaleDateString('es-AR',{day:'2-digit',month:'2-digit'}))}</span></div>
+        <div style="flex:1">
+          <div><strong>${escH(nombreUsuario(a.usuario_id))}</strong> · <code style="background:#f5f7f9;padding:1px 5px;border-radius:3px;font-size:11px">${a.operacion||'—'}</code> en <strong>${a.tabla||'—'}</strong>
+            ${badges.map(b => `<span style="background:${b.c};color:${b.bc};padding:1px 7px;border-radius:9px;font-size:10.5px;font-weight:600;margin-left:5px">${b.e} ${b.t}</span>`).join('')}
+          </div>
+          ${a.motivo ? `<div style="color:#374151;margin-top:3px;font-size:12px">📝 ${escH(a.motivo)}</div>` : ''}
+          ${_anoms.modoTecnico && a.registro_id ? `<div style="color:#6b7280;margin-top:3px;font-size:10.5px;font-family:Consolas,monospace">registro_id: ${escH(a.registro_id).slice(0,80)}${a.registro_id.length>80?'…':''}</div>` : ''}
+        </div>
       </div>`;
     });
+    if(filtrados.length > 500){
+      html += `<div style="padding:10px 14px;background:#f9fafb;color:#6b7280;font-size:11.5px;font-style:italic">Mostrando las 500 más recientes de ${filtrados.length}. Afiná con los filtros para ver otras.</div>`;
+    }
   }
-  html += '</div></div>';
+  html += `</div></div>`;
 
-  // CARD 3: Fuera de horario
-  const borFuera = fuera.length === 0 ? borderCol('verde') : fuera.length < 5 ? borderCol('amarillo') : borderCol('rojo');
-  html += `<div style="${CARD_BASE};border-left:4px solid ${borFuera}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">🌙</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Fuera de horario</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">De 22:00 a 06:00 o fin de semana</p></div>
+  // ========= MODO TÉCNICO (solo admin/desarrollador y si lo activaron) =========
+  if(_anoms.esTecnico && _anoms.modoTecnico){
+    html += `<div style="margin-top:20px;padding:14px;background:#1a1d24;color:#e5e7eb;border-radius:8px">
+      <div style="font-size:13px;font-weight:700;color:#8a5baa;margin-bottom:12px">🔧 Modo técnico — Visible solo para rol admin/desarrollador</div>
+      <div id="_anomTec" style="font-family:Consolas,monospace;font-size:11.5px;line-height:1.6">⏳ Cargando datos técnicos…</div>
     </div>`;
-  if(!fuera.length){
-    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin actividad fuera de horario. ✓</p>';
-  } else {
-    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
-    fuera.forEach(a => {
-      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
-        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'} · ${a.operacion||'—'}<br>
-        <span style="color:#6b7280">${fmtFecha(a.fecha)}</span>
-      </div>`;
-    });
-    html += '</div>';
+    setTimeout(_anomCargarTecnico, 10);
   }
-  html += '</div>';
-
-  // CARD 4: Volumen inusual
-  const borVol = highVolume.length === 0 ? borderCol('verde') : borderCol('amarillo');
-  html += `<div style="${CARD_BASE};border-left:4px solid ${borVol}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">📈</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Volumen inusual (últimas 24h)</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">Usuarios con &gt;50 acciones en 24 horas</p></div>
-    </div>`;
-  if(!highVolume.length){
-    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin picos de volumen. ✓</p>';
-  } else {
-    html += '<ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7">';
-    highVolume.forEach(([uid, c]) => {
-      html += `<li><strong>${escH(nombreUsuario(uid))}</strong>: ${c} acciones</li>`;
-    });
-    html += '</ul>';
-  }
-  html += '</div>';
-
-  // CARD 5: Con motivo (correcciones y acciones protegidas)
-  html += `<div style="${CARD_BASE}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">✏️</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Correcciones con motivo</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">Cambios en los que se pidió justificación al usuario</p></div>
-    </div>`;
-  if(!conMotivo.length){
-    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin correcciones en las últimas 2000 acciones.</p>';
-  } else {
-    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
-    conMotivo.forEach(a => {
-      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
-        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'} · ${a.operacion||'—'}
-        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
-        <br><span style="color:#374151">📝 ${escH(a.motivo)}</span>
-      </div>`;
-    });
-    html += '</div>';
-  }
-  html += '</div>';
-
-  // CARD 6: Eliminaciones
-  const borDel = eliminaciones.length === 0 ? borderCol('verde') : borderCol('rojo');
-  html += `<div style="${CARD_BASE};border-left:4px solid ${borDel}">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">🗑️</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Eliminaciones</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">Cualquier DELETE registrado</p></div>
-    </div>`;
-  if(!eliminaciones.length){
-    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin eliminaciones registradas. ✓</p>';
-  } else {
-    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
-    eliminaciones.forEach(a => {
-      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
-        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'}
-        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
-        ${a.motivo ? `<br><span style="color:#374151">📝 ${escH(a.motivo)}</span>` : ''}
-      </div>`;
-    });
-    html += '</div>';
-  }
-  html += '</div>';
-
-  // CARD 7: Resumen semanal por usuario
-  html += `<div style="${CARD_BASE};grid-column:1/-1">
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-      <span style="font-size:24px">👥</span>
-      <div><h3 style="margin:0;font-size:14px;font-weight:700">Actividad por usuario · Últimos 7 días</h3>
-      <p style="margin:0;font-size:11px;color:#6b7280">Para ver quién cargó mucho / poco</p></div>
-    </div>`;
-  if(!resumenEntries.length){
-    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin actividad semanal registrada.</p>';
-  } else {
-    html += '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:#f6f3fa;text-align:left">' +
-            '<th style="padding:6px 10px">Usuario</th><th style="padding:6px 10px;text-align:right">Total</th><th style="padding:6px 10px">Desglose por tabla</th></tr></thead><tbody>';
-    resumenEntries.forEach(([uid, info]) => {
-      const tablas = Object.entries(info.tablas).sort((a,b) => b[1]-a[1]).map(([t, c]) => `${t} (${c})`).join(' · ');
-      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:6px 10px"><strong>${escH(nombreUsuario(uid))}</strong></td><td style="padding:6px 10px;text-align:right"><strong>${info.total}</strong></td><td style="padding:6px 10px;color:#6b7280">${tablas}</td></tr>`;
-    });
-    html += '</tbody></table>';
-  }
-  html += '</div>';
-
-  html += '</div></div>';
 
   cont.innerHTML = html;
 }
 
-// Helper de escape por si no está definido más arriba
-if(typeof escH === 'undefined'){
-  window.escH = function(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); };
+async function _anomCargarTecnico(){
+  const tec = document.getElementById('_anomTec');
+  if(!tec) return;
+
+  // Query a auth.users para logins
+  let loginsHtml = '<span style="color:#f87171">No accesible desde el cliente</span>';
+  try {
+    const { data: loginsData, error: le } = await sb.rpc('anoms_debug_logins').select();
+    if(!le && loginsData){
+      loginsHtml = JSON.stringify(loginsData, null, 2);
+    } else {
+      loginsHtml = '<span style="color:#fbbf24">Requiere una función RPC server-side (ver más abajo).</span>';
+    }
+  } catch(e){
+    loginsHtml = '<span style="color:#f87171">' + e.message + '</span>';
+  }
+
+  // Estado de los triggers
+  let trgHtml = '';
+  try {
+    const { data: trgData } = await sb.rpc('anoms_debug_triggers').select();
+    if(trgData) trgHtml = JSON.stringify(trgData, null, 2);
+    else trgHtml = '<span style="color:#fbbf24">Función RPC anoms_debug_triggers no creada todavía.</span>';
+  } catch(e){
+    trgHtml = '<span style="color:#f87171">' + e.message + '</span>';
+  }
+
+  // Última fila cruda de auditoría
+  const ultima = _anoms.audit[0] || null;
+  const ultimaJson = ultima ? JSON.stringify(ultima, null, 2) : '(sin filas en auditoría)';
+
+  tec.innerHTML = `
+<strong style="color:#8a5baa">📊 ESTADO DE AUDITORÍA:</strong>
+Total filas en caché: ${_anoms.audit.length}
+Primera (más antigua): ${_anoms.audit.length ? _anoms.audit[_anoms.audit.length-1].fecha : '—'}
+Última (más nueva): ${_anoms.audit.length ? _anoms.audit[0].fecha : '—'}
+
+<strong style="color:#8a5baa">🔐 LOGINS (últimas 24h desde auth.users):</strong>
+${loginsHtml}
+
+<strong style="color:#8a5baa">⚙️ TRIGGERS DE AUDITORÍA ACTIVOS:</strong>
+${trgHtml}
+
+<strong style="color:#8a5baa">📄 ÚLTIMA FILA DE AUDITORÍA (raw JSON):</strong>
+<pre style="background:#0f1115;padding:10px;border-radius:4px;overflow-x:auto;color:#d1d5db;margin:4px 0 0">${escH(ultimaJson)}</pre>
+
+<div style="margin-top:14px;padding:10px;background:#2a1d24;border-left:3px solid #c9850a;border-radius:4px;color:#fbbf24;font-size:11px">
+⚠️ Para que las queries de logins y triggers funcionen, hay que crear 2 funciones RPC en Supabase.
+Decime si querés que te pase el SQL para habilitarlas.
+</div>
+  `;
 }
 
 </script>

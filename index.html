@@ -183,6 +183,7 @@ tbody tr:hover{background:#fafbfd}
   <button onclick="showTab('anecdotario')" data-tab="anecdotario">📒 Anecdotario</button>
   <button onclick="showTab('promocion')" data-tab="promocion">🎓 Promoción y egresados</button>
   <button onclick="showTab('actividad')" data-tab="actividad">👩‍🏫 Actividad Docente</button>
+  <button onclick="showTab('anomalias')" data-tab="anomalias">⚠️ Anomalías</button>
 </div>
 
 <!-- MAIN -->
@@ -410,6 +411,11 @@ tbody tr:hover{background:#fafbfd}
     </div>
   </div>
 
+  <!-- Tab Anomalías (v2026-12-16) -->
+  <div id="tab-anomalias" class="hidden">
+    <div style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando panel de anomalías…</div>
+  </div>
+
 </main>
 
 <script>
@@ -529,7 +535,7 @@ function showTab(t){
   document.querySelectorAll('.tabs-nav button').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === t);
   });
-  ['resumen','pedagogico','convivencia','inclusion','anecdotario','promocion','actividad'].forEach(id => {
+  ['resumen','pedagogico','convivencia','inclusion','anecdotario','promocion','actividad','anomalias'].forEach(id => {
     const el = document.getElementById('tab-' + id);
     if(el) el.classList.toggle('hidden', id !== t);
   });
@@ -539,6 +545,7 @@ function showTab(t){
   if(t === 'inclusion') renderInclusion();
   if(t === 'anecdotario') renderAnecdotario();
   if(t === 'promocion') prIniciar();
+  if(t === 'anomalias') renderAnomalias();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2532,6 +2539,246 @@ function renderAnecLista(){
       ${r.accion ? `<div style="font-size:12px;color:var(--text2);margin-top:4px;white-space:pre-wrap"><b>✅ Acción:</b> ${escH(r.accion)}</div>` : ''}
     </details>`;
   }).join('') + (lista.length > max ? `<p style="font-size:11px;color:var(--text3);margin-top:6px">Mostrando las ${max} más recientes de ${lista.length}. Usá los filtros para encontrar otras.</p>` : '');
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TAB ANOMALÍAS (v2026-12-16)
+// Lee public.auditoria y arma 6 tarjetas de alertas y actividad reciente.
+// Los triggers automáticos AFTER INSERT se activaron el 16/12/2026 sobre
+// notas, evaluaciones, registros y reconocimientos. Antes de esa fecha solo
+// se registran las acciones con motivo (correcciones y eliminaciones).
+// ═══════════════════════════════════════════════════════════════════════════
+async function renderAnomalias(){
+  const cont = document.getElementById('tab-anomalias');
+  if(!cont) return;
+  cont.innerHTML = '<div style="padding:20px;color:#6b7280">⏳ Cargando auditoría…</div>';
+
+  // 1) Traer últimas 2000 filas de auditoría
+  const { data: audit, error } = await sb.from('auditoria')
+    .select('id, fecha, tabla, operacion, registro_id, usuario_id, app, motivo')
+    .order('fecha', { ascending: false })
+    .limit(2000);
+
+  if(error){
+    cont.innerHTML = '<div class="soon"><div class="big">⛔</div><h3>No se pudo leer la auditoría</h3><p style="font-size:12px;margin-top:8px;color:#a34434">' + error.message + '</p></div>';
+    return;
+  }
+
+  // 2) Resolver nombres de usuarios (si no están cargados, los traemos)
+  if(!datos || !datos.usuarios || !datos.usuarios.length){
+    const { data: us } = await sb.from('usuarios').select('id, email, nombre, rol');
+    if(!datos) window.datos = {};
+    datos.usuarios = us || [];
+  }
+  const userMap = new Map((datos.usuarios || []).map(u => [u.id, (u.nombre || u.email || '').trim()]));
+  const nombreUsuario = (uid) => userMap.get(uid) || (uid ? ('usuario ' + uid.slice(0,8)) : 'sin usuario');
+
+  // 3) Ventanas de tiempo
+  const ahora = new Date();
+  const hace24h = new Date(ahora.getTime() - 24*3600*1000);
+  const hace7dias = new Date(ahora.getTime() - 7*24*3600*1000);
+  const fmtFecha = (f) => {
+    try { return new Date(f).toLocaleString('es-AR', {dateStyle:'short', timeStyle:'short'}); }
+    catch(e){ return f; }
+  };
+
+  // 4) Calcular las 6 vistas
+  const ultimas = audit.slice(0, 20);
+
+  const fuera = audit.filter(a => {
+    if(!a.fecha) return false;
+    const d = new Date(a.fecha);
+    const h = d.getHours();
+    const w = d.getDay();
+    return (h >= 22 || h < 6 || w === 0 || w === 6);
+  }).slice(0, 20);
+
+  const porUserCount = {};
+  audit.filter(a => a.fecha && new Date(a.fecha) >= hace24h).forEach(a => {
+    porUserCount[a.usuario_id] = (porUserCount[a.usuario_id] || 0) + 1;
+  });
+  const highVolume = Object.entries(porUserCount)
+    .filter(([uid, c]) => c > 50)
+    .sort((a,b) => b[1] - a[1]);
+
+  const conMotivo = audit.filter(a => a.motivo && a.app !== 'trigger_auto').slice(0, 20);
+
+  const eliminaciones = audit.filter(a => a.operacion === 'DELETE').slice(0, 20);
+
+  const porUserSemanal = {};
+  audit.filter(a => a.fecha && new Date(a.fecha) >= hace7dias).forEach(a => {
+    const k = a.usuario_id || '__sin__';
+    if(!porUserSemanal[k]) porUserSemanal[k] = { total:0, tablas:{} };
+    porUserSemanal[k].total += 1;
+    porUserSemanal[k].tablas[a.tabla] = (porUserSemanal[k].tablas[a.tabla] || 0) + 1;
+  });
+  const resumenEntries = Object.entries(porUserSemanal).sort((a,b) => b[1].total - a[1].total);
+
+  // 5) Render
+  const CARD_BASE = 'background:white;border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:14px';
+  const borderCol = (nivel) => nivel==='rojo' ? '#a34434' : nivel==='amarillo' ? '#c9850a' : '#2e5e3f';
+
+  let html = `<div style="padding:16px">
+    <h2 style="margin:0 0 8px;font-size:20px;font-weight:700">⚠️ Panel de Anomalías</h2>
+    <p style="font-size:12px;color:#6b7280;margin-bottom:16px;max-width:780px">
+      Lee la tabla <code>public.auditoria</code>. Los triggers automáticos se activaron el <strong>16/12/2026</strong>:
+      antes de esa fecha solo verás correcciones y eliminaciones hechas con motivo explícito.
+      Desde hoy, cada alta de nota, evaluación, llamado o reconocimiento queda registrada automáticamente.
+    </p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px">`;
+
+  // CARD 1: Totales
+  html += `<div style="${CARD_BASE}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">📊</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Totales</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">De las últimas ${audit.length} acciones</p></div>
+    </div>
+    <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.8">
+      <li>Filas cargadas: <strong>${audit.length}${audit.length===2000?'+ (tope)':''}</strong></li>
+      <li>Últimas 24 horas: <strong>${audit.filter(a=>a.fecha && new Date(a.fecha)>=hace24h).length}</strong></li>
+      <li>Últimos 7 días: <strong>${audit.filter(a=>a.fecha && new Date(a.fecha)>=hace7dias).length}</strong></li>
+      <li>Fuera de horario: <strong>${fuera.length}</strong></li>
+      <li>Con motivo escrito: <strong>${conMotivo.length}</strong></li>
+      <li>Eliminaciones: <strong>${eliminaciones.length}</strong></li>
+    </ul>
+  </div>`;
+
+  // CARD 2: Últimas 20 acciones
+  html += `<div style="${CARD_BASE}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">🕐</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Últimas 20 acciones</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">Toda la actividad más reciente</p></div>
+    </div>
+    <div style="max-height:280px;overflow-y:auto;font-size:11.5px">`;
+  if(!ultimas.length){
+    html += '<p style="color:#6b7280;font-style:italic">Sin actividad en auditoría todavía.</p>';
+  } else {
+    ultimas.forEach(a => {
+      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
+        <strong>${a.tabla||'—'}</strong> · ${a.operacion||'—'} · ${escH(nombreUsuario(a.usuario_id))}
+        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
+        ${a.motivo ? `<br><span style="color:#374151">📝 ${escH(a.motivo)}</span>` : ''}
+      </div>`;
+    });
+  }
+  html += '</div></div>';
+
+  // CARD 3: Fuera de horario
+  const borFuera = fuera.length === 0 ? borderCol('verde') : fuera.length < 5 ? borderCol('amarillo') : borderCol('rojo');
+  html += `<div style="${CARD_BASE};border-left:4px solid ${borFuera}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">🌙</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Fuera de horario</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">De 22:00 a 06:00 o fin de semana</p></div>
+    </div>`;
+  if(!fuera.length){
+    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin actividad fuera de horario. ✓</p>';
+  } else {
+    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
+    fuera.forEach(a => {
+      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
+        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'} · ${a.operacion||'—'}<br>
+        <span style="color:#6b7280">${fmtFecha(a.fecha)}</span>
+      </div>`;
+    });
+    html += '</div>';
+  }
+  html += '</div>';
+
+  // CARD 4: Volumen inusual
+  const borVol = highVolume.length === 0 ? borderCol('verde') : borderCol('amarillo');
+  html += `<div style="${CARD_BASE};border-left:4px solid ${borVol}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">📈</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Volumen inusual (últimas 24h)</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">Usuarios con &gt;50 acciones en 24 horas</p></div>
+    </div>`;
+  if(!highVolume.length){
+    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin picos de volumen. ✓</p>';
+  } else {
+    html += '<ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7">';
+    highVolume.forEach(([uid, c]) => {
+      html += `<li><strong>${escH(nombreUsuario(uid))}</strong>: ${c} acciones</li>`;
+    });
+    html += '</ul>';
+  }
+  html += '</div>';
+
+  // CARD 5: Con motivo (correcciones y acciones protegidas)
+  html += `<div style="${CARD_BASE}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">✏️</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Correcciones con motivo</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">Cambios en los que se pidió justificación al usuario</p></div>
+    </div>`;
+  if(!conMotivo.length){
+    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin correcciones en las últimas 2000 acciones.</p>';
+  } else {
+    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
+    conMotivo.forEach(a => {
+      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
+        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'} · ${a.operacion||'—'}
+        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
+        <br><span style="color:#374151">📝 ${escH(a.motivo)}</span>
+      </div>`;
+    });
+    html += '</div>';
+  }
+  html += '</div>';
+
+  // CARD 6: Eliminaciones
+  const borDel = eliminaciones.length === 0 ? borderCol('verde') : borderCol('rojo');
+  html += `<div style="${CARD_BASE};border-left:4px solid ${borDel}">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">🗑️</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Eliminaciones</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">Cualquier DELETE registrado</p></div>
+    </div>`;
+  if(!eliminaciones.length){
+    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin eliminaciones registradas. ✓</p>';
+  } else {
+    html += '<div style="max-height:280px;overflow-y:auto;font-size:11.5px">';
+    eliminaciones.forEach(a => {
+      html += `<div style="padding:5px 0;border-bottom:1px solid #f0f0f0">
+        <strong>${escH(nombreUsuario(a.usuario_id))}</strong> · ${a.tabla||'—'}
+        <span style="color:#6b7280;float:right">${fmtFecha(a.fecha)}</span>
+        ${a.motivo ? `<br><span style="color:#374151">📝 ${escH(a.motivo)}</span>` : ''}
+      </div>`;
+    });
+    html += '</div>';
+  }
+  html += '</div>';
+
+  // CARD 7: Resumen semanal por usuario
+  html += `<div style="${CARD_BASE};grid-column:1/-1">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+      <span style="font-size:24px">👥</span>
+      <div><h3 style="margin:0;font-size:14px;font-weight:700">Actividad por usuario · Últimos 7 días</h3>
+      <p style="margin:0;font-size:11px;color:#6b7280">Para ver quién cargó mucho / poco</p></div>
+    </div>`;
+  if(!resumenEntries.length){
+    html += '<p style="color:#6b7280;font-style:italic;font-size:12px">Sin actividad semanal registrada.</p>';
+  } else {
+    html += '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:#f6f3fa;text-align:left">' +
+            '<th style="padding:6px 10px">Usuario</th><th style="padding:6px 10px;text-align:right">Total</th><th style="padding:6px 10px">Desglose por tabla</th></tr></thead><tbody>';
+    resumenEntries.forEach(([uid, info]) => {
+      const tablas = Object.entries(info.tablas).sort((a,b) => b[1]-a[1]).map(([t, c]) => `${t} (${c})`).join(' · ');
+      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:6px 10px"><strong>${escH(nombreUsuario(uid))}</strong></td><td style="padding:6px 10px;text-align:right"><strong>${info.total}</strong></td><td style="padding:6px 10px;color:#6b7280">${tablas}</td></tr>`;
+    });
+    html += '</tbody></table>';
+  }
+  html += '</div>';
+
+  html += '</div></div>';
+
+  cont.innerHTML = html;
+}
+
+// Helper de escape por si no está definido más arriba
+if(typeof escH === 'undefined'){
+  window.escH = function(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); };
 }
 
 </script>

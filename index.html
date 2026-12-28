@@ -174,6 +174,9 @@ tbody tr:hover{background:#fafbfd}
   </div>
 </nav>
 
+<!-- v2027.1: banner de contexto (año lectivo + modo prueba) -->
+<div id="bannerContexto" style="display:none"></div>
+
 <!-- TABS -->
 <div class="tabs-nav" id="tabsNav" style="display:none">
   <button class="active" onclick="showTab('resumen')" data-tab="resumen">📊 Resumen Ejecutivo</button>
@@ -183,6 +186,7 @@ tbody tr:hover{background:#fafbfd}
   <button onclick="showTab('anecdotario')" data-tab="anecdotario">📒 Anecdotario</button>
   <button onclick="showTab('promocion')" data-tab="promocion">🎓 Promoción y egresados</button>
   <button onclick="showTab('actividad')" data-tab="actividad">👩‍🏫 Actividad Docente</button>
+  <button onclick="showTab('periodos')" data-tab="periodos">📅 Períodos</button>
   <button onclick="showTab('anomalias')" data-tab="anomalias">⚠️ Anomalías</button>
 </div>
 
@@ -192,7 +196,7 @@ tbody tr:hover{background:#fafbfd}
   <!-- Tab Resumen -->
   <div id="tab-resumen">
     <h2 class="section-title">📊 Resumen Ejecutivo</h2>
-    <p class="section-sub">Panorama institucional del nivel primario — año lectivo <span id="anoResumen">2026</span></p>
+    <p class="section-sub">Panorama institucional del nivel primario — año lectivo <span id="anoResumen">—</span></p>
 
     <div class="kpi-grid" id="kpiGrid">
       <div class="loading">Cargando indicadores</div>
@@ -411,6 +415,11 @@ tbody tr:hover{background:#fafbfd}
     </div>
   </div>
 
+  <!-- Tab Períodos (v2027.1 — fuente de verdad del calendario escolar) -->
+  <div id="tab-periodos" class="hidden">
+    <div id="periodosContenido" style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando…</div>
+  </div>
+
   <!-- Tab Anomalías (v2026-12-16) -->
   <div id="tab-anomalias" class="hidden">
     <div style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando panel de anomalías…</div>
@@ -446,7 +455,66 @@ let datos = {
   anecdotario: [],      // registro anecdótico (Asistente GEI)
   anecdotarioError: null
 };
-const anoEscolar = new Date().getFullYear();
+// v2027.1: anoEscolar pasa a ser dinámico, se sincroniza con config_global.
+let anoEscolar = new Date().getFullYear();
+
+// v2027.1: estado de modo prueba + año lectivo activo (config_global).
+let modoPrueba       = { activo:false, desde:null, hasta:null, ano_prueba:null, motivo:null };
+let anoLectivoActivo = { ano:null, cerrado:false };
+
+// v2027.1: datos de períodos (rangos + cierres) leídos desde Supabase.
+let rangosPeriodos   = {};   // { 'P1': {desde,hasta,nombre}, ... }
+let periodosCerrados = {};   // { '2027_P1': {fecha,usuario,...} }
+
+// v2027.1: definición de períodos del nivel primario (igual que Convivencia AEC).
+const PERIODOS_ESCOLARES = [
+  {id:'P1', nombre:'Primer Período'},
+  {id:'P2', nombre:'Segundo Período'},
+  {id:'P3', nombre:'Calificación Final'},
+  {id:'P4', nombre:'Intensificación'},
+  {id:'P5', nombre:'Acreditación'}
+];
+
+function rangosPorDefectoPrimaria(ano){
+  const y = parseInt(ano);
+  return {
+    'P1': { desde:`${y}-03-01`, hasta:`${y}-06-30`, nombre:'Primer Período' },
+    'P2': { desde:`${y}-07-01`, hasta:`${y}-09-15`, nombre:'Segundo Período' },
+    'P3': { desde:`${y}-09-16`, hasta:`${y}-11-30`, nombre:'Calificación Final' },
+    'P4': { desde:`${y}-12-01`, hasta:`${y}-12-22`, nombre:'Intensificación' },
+    'P5': { desde:`${y+1}-02-01`, hasta:`${y+1}-02-28`, nombre:'Acreditación' },
+  };
+}
+
+function anoEscolarActual(){
+  if(modoPrueba && modoPrueba.activo === true && modoPrueba.ano_prueba) return String(modoPrueba.ano_prueba);
+  if(anoLectivoActivo && anoLectivoActivo.ano) return String(anoLectivoActivo.ano);
+  const h = new Date(), m = h.getMonth() + 1;
+  return String(m <= 2 ? h.getFullYear() - 1 : h.getFullYear());
+}
+function flagPrueba(){ return !!(modoPrueba && modoPrueba.activo === true); }
+
+function fmtFechaISO(iso){
+  if(!iso) return '';
+  const p = String(iso).split('-');
+  if(p.length < 3) return String(iso);
+  return p[2].slice(0,2) + '/' + p[1] + '/' + p[0];
+}
+
+function actualizarBannerContexto(){
+  const b = document.getElementById('bannerContexto');
+  if(!b) return;
+  const ano = anoEscolarActual();
+  if(modoPrueba && modoPrueba.activo === true){
+    b.style.cssText = 'display:block;padding:7px 14px;font-size:12px;font-weight:600;text-align:center;background:#fef3c7;color:#92400e;border-bottom:2px solid #f59e0b';
+    const hasta = modoPrueba.hasta ? (' hasta el ' + fmtFechaISO(modoPrueba.hasta)) : '';
+    b.innerHTML = '🧪 <strong>MODO PRUEBA ACTIVO</strong> · Año lectivo: <strong>' + ano +
+                  '</strong> · Los datos cargados ahora se borrarán al cerrar la prueba' + hasta;
+  } else {
+    b.style.cssText = 'display:block;padding:7px 14px;font-size:12px;font-weight:600;text-align:center;background:#dcfce7;color:#166534;border-bottom:2px solid #22c55e';
+    b.innerHTML = '📅 Año lectivo activo: <strong>' + ano + '</strong>';
+  }
+}
 let NG = { evaluaciones: [], notas: [], evalAp: [], cierresLista: [], idx: {}, cierres: {}, errores: [], errorCierres: null };
 
 function escH(s){
@@ -535,7 +603,7 @@ function showTab(t){
   document.querySelectorAll('.tabs-nav button').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === t);
   });
-  ['resumen','pedagogico','convivencia','inclusion','anecdotario','promocion','actividad','anomalias'].forEach(id => {
+  ['resumen','pedagogico','convivencia','inclusion','anecdotario','promocion','actividad','periodos','anomalias'].forEach(id => {
     const el = document.getElementById('tab-' + id);
     if(el) el.classList.toggle('hidden', id !== t);
   });
@@ -545,6 +613,7 @@ function showTab(t){
   if(t === 'inclusion') renderInclusion();
   if(t === 'anecdotario') renderAnecdotario();
   if(t === 'promocion') prIniciar();
+  if(t === 'periodos') renderPeriodos();
   if(t === 'anomalias') renderAnomalias();
 }
 
@@ -553,6 +622,38 @@ function showTab(t){
 // ═══════════════════════════════════════════════════════════════════════════
 async function cargarDatos(){
   try {
+    // v2027.1: 0) config_global + rangos + cierres antes que nada.
+    try {
+      const { data: cfgs } = await sb.from('config_global').select('clave, valor');
+      (cfgs || []).forEach(c => {
+        if(c.clave === 'modo_prueba' && c.valor)       modoPrueba       = Object.assign({activo:false}, c.valor);
+        if(c.clave === 'ano_lectivo_activo' && c.valor) anoLectivoActivo = Object.assign({ano:null,cerrado:false}, c.valor);
+      });
+      anoEscolar = Number(anoEscolarActual());
+      actualizarBannerContexto();
+      const elAR = document.getElementById('anoResumen');
+      if(elAR) elAR.textContent = anoEscolar;
+    } catch(e){ console.warn('⚠ No se pudo leer config_global:', e && e.message ? e.message : e); }
+
+    // Rangos de períodos (para la pestaña Períodos)
+    try {
+      const { data: rdata } = await sb.from('rangos_periodos').select('*');
+      rangosPeriodos = {};
+      (rdata || []).forEach(r => {
+        if(!rangosPeriodos[r.ano_escolar]) rangosPeriodos[r.ano_escolar] = {};
+        rangosPeriodos[r.ano_escolar][r.periodo_id] = {
+          desde: r.fecha_desde, hasta: r.fecha_hasta, nombre: r.periodo_nombre
+        };
+      });
+    } catch(e){ console.warn('⚠ No se pudo leer rangos_periodos:', e && e.message ? e.message : e); }
+
+    // Períodos cerrados
+    try {
+      const { data: pdata } = await sb.from('periodos_cerrados').select('*');
+      periodosCerrados = {};
+      (pdata || []).forEach(p => { periodosCerrados[p.id] = p; });
+    } catch(e){ console.warn('⚠ No se pudo leer periodos_cerrados:', e && e.message ? e.message : e); }
+
     const [alumnos, materias, NGres, aprendizajes, registros, reconocimientos, casosSoe, asignaciones, usuarios, anecdotario] = await Promise.all([
       sb.from('alumnos').select('id, nombre, grado, nivel, activo, ano_escolar_actual, tiene_cud, tiene_dai, tiene_ppi').eq('activo', true),
       sb.from('materias').select('id, nombre, grado, area_pedagogica'),
@@ -2831,6 +2932,180 @@ ${trgHtml}
 
   `;
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v2027.1 — TAB PERÍODOS ESCOLARES
+// Fuente de verdad del calendario escolar para todo el ecosistema FASTA.
+// Dirección define las fechas de cada período aquí y GEI, Convivencia, SOE
+// las leen desde `rangos_periodos` y `periodos_cerrados`.
+// ═══════════════════════════════════════════════════════════════════════════
+function esDireccionOAdminPanel(){
+  const rol = (usuarioActual && usuarioActual.rol) || '';
+  return ['direccion','admin','desarrollador'].includes(rol);
+}
+
+async function renderPeriodos(){
+  const cont = document.getElementById('periodosContenido');
+  if(!cont) return;
+
+  if(!esDireccionOAdminPanel()){
+    cont.innerHTML = '<div class="card"><h3>Sin acceso</h3><p>Solo Dirección, Admin y Desarrollador pueden gestionar los períodos escolares.</p></div>';
+    return;
+  }
+
+  const anoSel = (window._anoPeriodosSel) || anoEscolarActual();
+  window._anoPeriodosSel = anoSel;
+  const rangosAno = (rangosPeriodos[anoSel]) || rangosPorDefectoPrimaria(anoSel);
+  const anosDisponibles = ['2025','2026','2027','2028'];
+
+  // Rangos → filas de tabla editable
+  let filasRangos = '';
+  PERIODOS_ESCOLARES.forEach(p => {
+    const r = rangosAno[p.id] || rangosPorDefectoPrimaria(anoSel)[p.id];
+    filasRangos += `<tr>
+      <td style="padding:8px"><b>${escH(p.nombre)}</b></td>
+      <td style="padding:8px"><input type="date" id="pd_${p.id}" value="${r.desde}" style="padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:12px"></td>
+      <td style="padding:8px"><input type="date" id="ph_${p.id}" value="${r.hasta}" style="padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:12px"></td>
+    </tr>`;
+  });
+
+  // Cierres → filas con botones
+  let filasCierres = '';
+  PERIODOS_ESCOLARES.forEach(p => {
+    const key = anoSel + '_' + p.id;
+    const cerrado = periodosCerrados[key];
+    filasCierres += `<tr>
+      <td style="padding:8px"><b>${escH(p.nombre)}</b></td>
+      <td style="padding:8px">${cerrado
+          ? `<span style="color:#a34434;font-weight:700">🔒 CERRADO</span><br><span style="font-size:11px;color:#6b7280">por ${escH(cerrado.usuario_nombre || '—')} el ${escH(cerrado.fecha || '').slice(0,10)}</span>`
+          : `<span style="color:#2e5e3f;font-weight:600">🟢 Abierto</span>`}</td>
+      <td style="padding:8px">${cerrado
+          ? `<button class="btn-sec" onclick="reabrirPeriodoPanel('${anoSel}','${p.id}','${escH(p.nombre)}')">🔓 Reabrir</button>`
+          : `<button class="btn-ok" style="background:#a34434;color:#fff;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;font-size:12px" onclick="cerrarPeriodoPanel('${anoSel}','${p.id}','${escH(p.nombre)}')">🔒 Cerrar</button>`}</td>
+    </tr>`;
+  });
+
+  cont.innerHTML = `
+    <h2 class="section-title">📅 Períodos Escolares</h2>
+    <p class="section-sub">Fuente de verdad del calendario para GEI, Convivencia AEC, SOE y todas las apps del ecosistema.</p>
+
+    <div class="card" style="background:#eff6ff;border-left:4px solid #1d3a5f">
+      <h3 style="color:#1d3a5f">ℹ Cómo funciona</h3>
+      <p style="font-size:13px;color:#374151">
+        Definí las fechas de inicio y fin de cada período. Las apps detectan automáticamente a qué período
+        corresponde cada registro según la fecha del hecho.<br>
+        Cuando un período se <b>cierra</b>, los docentes no pueden modificar ni cargar más datos de ese período
+        en ninguna app del ecosistema.
+      </p>
+    </div>
+
+    <div class="card">
+      <div style="margin-bottom:12px">
+        <label style="font-size:12px;color:#374151;margin-right:8px">Año escolar</label>
+        <select onchange="window._anoPeriodosSel=this.value;renderPeriodos()" style="padding:5px 10px;border:1px solid #ccc;border-radius:4px;font-size:12px">
+          ${anosDisponibles.map(a => `<option value="${a}" ${a===anoSel?'selected':''}>${a}</option>`).join('')}
+        </select>
+      </div>
+
+      <h3>Rangos de fecha</h3>
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead><tr style="background:#f3f4f6"><th style="padding:8px;text-align:left">Período</th><th style="padding:8px;text-align:left">Desde</th><th style="padding:8px;text-align:left">Hasta</th></tr></thead>
+          <tbody>${filasRangos}</tbody>
+        </table>
+      </div>
+
+      <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-ok" style="background:#1d3a5f;color:#fff;border:none;padding:8px 14px;border-radius:4px;cursor:pointer;font-size:13px;font-weight:600" onclick="guardarRangosPeriodosPanel('${anoSel}')">💾 Guardar rangos</button>
+        <button class="btn-sec" style="background:#e5e7eb;color:#111827;border:none;padding:8px 14px;border-radius:4px;cursor:pointer;font-size:13px" onclick="restablecerRangosPanel('${anoSel}')">Restablecer por defecto</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>🔒 Cierre de períodos</h3>
+      <p style="font-size:13px;color:#374151">
+        Cerrar un período impide cargar o modificar datos de ese período en todas las apps del ecosistema.
+        Útil cuando ya se cerraron las notas con la DGE.
+      </p>
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead><tr style="background:#f3f4f6"><th style="padding:8px;text-align:left">Período</th><th style="padding:8px;text-align:left">Estado</th><th style="padding:8px;text-align:left">Acción</th></tr></thead>
+          <tbody>${filasCierres}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+window.guardarRangosPeriodosPanel = async function(ano){
+  if(!esDireccionOAdminPanel()){ alert('⛔ Sin permiso.'); return; }
+  const filasSb = [];
+  const nuevos = {};
+  PERIODOS_ESCOLARES.forEach(p => {
+    const desde = document.getElementById('pd_' + p.id)?.value;
+    const hasta = document.getElementById('ph_' + p.id)?.value;
+    if(desde && hasta){
+      nuevos[p.id] = { desde, hasta, nombre: p.nombre };
+      filasSb.push({
+        id: ano + '_' + p.id,
+        ano_escolar: ano,
+        periodo_id: p.id,
+        periodo_nombre: p.nombre,
+        fecha_desde: desde,
+        fecha_hasta: hasta,
+        actualizado_en: new Date().toISOString()
+      });
+    }
+  });
+  try {
+    const { error } = await sb.from('rangos_periodos').upsert(filasSb);
+    if(error) throw error;
+    rangosPeriodos[ano] = nuevos;
+    alert('✓ Rangos guardados. Las apps los van a aplicar en la próxima recarga.');
+    renderPeriodos();
+  } catch(e){ alert('❌ Error al guardar: ' + e.message); }
+};
+
+window.restablecerRangosPanel = function(ano){
+  if(!confirm('¿Restablecer los rangos del año ' + ano + ' a los valores por defecto?\n\nNo se guarda hasta que presiones "Guardar rangos".')) return;
+  delete rangosPeriodos[ano];
+  renderPeriodos();
+};
+
+window.cerrarPeriodoPanel = async function(ano, periodoId, periodoNombre){
+  if(!esDireccionOAdminPanel()){ alert('⛔ Sin permiso.'); return; }
+  if(!confirm('¿Cerrar el ' + periodoNombre + ' del año ' + ano + '?\n\nLos docentes no podrán cargar ni modificar datos de ese período en ninguna app hasta que lo reabras.')) return;
+  const key = ano + '_' + periodoId;
+  const payload = {
+    id: key,
+    ano_escolar: ano,
+    periodo_id: periodoId,
+    periodo_nombre: periodoNombre,
+    fecha: new Date().toISOString(),
+    usuario_id: (usuarioActual && usuarioActual.id) || null,
+    usuario_nombre: (usuarioActual && (usuarioActual.nombre || usuarioActual.email)) || 'Dirección'
+  };
+  try {
+    const { error } = await sb.from('periodos_cerrados').upsert(payload);
+    if(error) throw error;
+    periodosCerrados[key] = payload;
+    alert('🔒 ' + periodoNombre + ' cerrado. Las apps lo verán como cerrado en la próxima recarga.');
+    renderPeriodos();
+  } catch(e){ alert('❌ Error al cerrar: ' + e.message); }
+};
+
+window.reabrirPeriodoPanel = async function(ano, periodoId, periodoNombre){
+  if(!esDireccionOAdminPanel()){ alert('⛔ Sin permiso.'); return; }
+  if(!confirm('¿Reabrir el ' + periodoNombre + ' del año ' + ano + '?\n\nLos docentes podrán volver a cargar y modificar datos de ese período.')) return;
+  const key = ano + '_' + periodoId;
+  try {
+    const { error } = await sb.from('periodos_cerrados').delete().eq('id', key);
+    if(error) throw error;
+    delete periodosCerrados[key];
+    alert('🔓 ' + periodoNombre + ' reabierto.');
+    renderPeriodos();
+  } catch(e){ alert('❌ Error al reabrir: ' + e.message); }
+};
 
 </script>
 

@@ -420,9 +420,12 @@ tbody tr:hover{background:#fafbfd}
     <div id="periodosContenido" style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando…</div>
   </div>
 
-  <!-- Tab Anomalías (v2026-12-16) -->
+  <!-- Tab Anomalías (v2026-12-16) + Detector de intrusos v2027.2 -->
   <div id="tab-anomalias" class="hidden">
-    <div style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando panel de anomalías…</div>
+    <div id="detectorIntrusos" style="margin-bottom:18px"></div>
+    <div id="panelAnomaliasAuditoria">
+      <div style="padding:16px;color:#6b7280;font-size:13px">⏳ Cargando panel de anomalías…</div>
+    </div>
   </div>
 
 </main>
@@ -2650,9 +2653,24 @@ function renderAnecLista(){
 
 // Estado local del tab (para re-render con filtros sin volver a consultar)
 let _anoms = { audit: [], loaded: false, filtros: { rango: '24h', usuario: '', tipo: '', tabla: '', busq: '' }, modoTecnico: false };
+
+// v2027.2: estado del detector de intrusos
+let _intrusos = { ejecutando:false, resultados:null, lastRun:null };
+
+// Apps oficiales del ecosistema FASTA — cualquier app distinta es sospechosa
+const APPS_OFICIALES = ['panel-direccion','gei','convivencia-aec','soe','vista-360','correccion-manual-sql','trigger_auto','_app_'];
+
+// Tablas donde un DELETE es crítico (pérdida de datos importantes)
+const TABLAS_CRITICAS_DELETE = ['alumnos','usuarios','historial_academico','promociones','evaluaciones','notas','registros','reconocimientos','anecdotario','casos_soe','docente_asignaciones'];
+
+// Tablas donde cualquier cambio es sensible (config del colegio)
+const TABLAS_SENSIBLES = ['usuarios','config_global','periodos_cerrados','rangos_periodos','config_promocion'];
 async function renderAnomalias(){
-  const cont = document.getElementById('tab-anomalias');
+  const cont = document.getElementById('panelAnomaliasAuditoria');
   if(!cont) return;
+
+  // v2027.2: render el detector de intrusos apenas se abre el tab
+  _intrusosRender();
 
   // 1) Cargar datos solo la primera vez (o al refrescar manualmente)
   if(!_anoms.loaded){
@@ -2695,8 +2713,10 @@ function _anomToggleTecnico(){
 
 // Render puro, sin IO. Usa _anoms.audit y _anoms.filtros.
 function _anomRender(){
-  const cont = document.getElementById('tab-anomalias');
+  const cont = document.getElementById('panelAnomaliasAuditoria');
   if(!cont) return;
+  // v2027.2: también renderizar el detector de intrusos (idempotente)
+  _intrusosRender();
   const audit = _anoms.audit;
   const f = _anoms.filtros;
   const userMap = new Map((datos.usuarios || []).map(u => [u.id, { nombre: (u.nombre||u.email||'').trim(), rol: u.rol }]));
@@ -3106,6 +3126,262 @@ window.reabrirPeriodoPanel = async function(ano, periodoId, periodoNombre){
     renderPeriodos();
   } catch(e){ alert('❌ Error al reabrir: ' + e.message); }
 };
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v2027.2 — DETECTOR DE INTRUSOS
+// Chequea la tabla auditoria buscando señales de accesos no autorizados:
+//   · Operaciones sin autor identificado (usuario_id NULL, app desconocida)
+//   · Operaciones con usuario_id que ya no existe en la tabla usuarios
+//   · Cambios en tablas sensibles (usuarios, config_global, periodos_cerrados)
+//   · DELETE en tablas críticas (alumnos, notas, historial...)
+//   · Patrones masivos (muchas ops en poco tiempo por un mismo usuario)
+//   · Operaciones fuera de horario escolar por roles que no deberían
+// ═══════════════════════════════════════════════════════════════════════════
+window.ejecutarDetectorIntrusos = async function(){
+  if(!esDireccionOAdminPanel()){ alert('⛔ Solo Dirección/Admin/Desarrollador.'); return; }
+  if(_intrusos.ejecutando) return;
+  _intrusos.ejecutando = true;
+  _intrusosRender();
+
+  try {
+    // Ventana de escaneo: últimos 30 días
+    const dias = 30;
+    const desde = new Date(Date.now() - dias*24*3600*1000).toISOString();
+
+    const [audit, usuarios] = await Promise.all([
+      sb.from('auditoria').select('id, fecha, tabla, operacion, registro_id, usuario_id, app, motivo, datos_anterior, datos_nuevo')
+        .gte('fecha', desde).order('fecha', { ascending:false }).limit(10000),
+      sb.from('usuarios').select('id, email, nombre, rol, activo')
+    ]);
+
+    if(audit.error) throw audit.error;
+    if(usuarios.error) throw usuarios.error;
+
+    const filas = audit.data || [];
+    const usersMap = new Map((usuarios.data || []).map(u => [u.id, u]));
+    const nombreUsr = (uid) => {
+      if(!uid) return '— sin autor —';
+      const u = usersMap.get(uid);
+      if(!u) return '👻 USUARIO INEXISTENTE (' + uid.slice(0,8) + '…)';
+      return (u.nombre || u.email || uid.slice(0,8)) + ' [' + (u.rol||'?') + ']';
+    };
+
+    const h = {
+      huerfanasSinUsuario: [],
+      huerfanasAppDesconocida: [],
+      usuariosFantasma: [],
+      cambiosSensibles: [],
+      deleteCriticos: [],
+      patronesMasivos: [],
+      fueraHorarioRolIndebido: []
+    };
+
+    // 1. Huérfanas sin autor
+    filas.forEach(f => {
+      if(!f.usuario_id && f.app !== 'trigger_auto'){
+        h.huerfanasSinUsuario.push(f);
+      }
+    });
+
+    // 2. Huérfanas con app desconocida
+    filas.forEach(f => {
+      if(f.app && !APPS_OFICIALES.includes(f.app)){
+        h.huerfanasAppDesconocida.push(f);
+      }
+    });
+
+    // 3. Usuarios fantasma
+    filas.forEach(f => {
+      if(f.usuario_id && !usersMap.has(f.usuario_id) && f.app !== 'trigger_auto'){
+        h.usuariosFantasma.push(f);
+      }
+    });
+
+    // 4. Cambios sensibles
+    filas.forEach(f => {
+      if(TABLAS_SENSIBLES.includes(f.tabla) && ['UPDATE','DELETE','INSERT'].includes(f.operacion)){
+        h.cambiosSensibles.push(f);
+      }
+    });
+
+    // 5. DELETE críticos
+    filas.forEach(f => {
+      if(f.operacion === 'DELETE' && TABLAS_CRITICAS_DELETE.includes(f.tabla)){
+        h.deleteCriticos.push(f);
+      }
+    });
+
+    // 6. Patrones masivos (más de 50 ops del mismo usuario en 5 minutos)
+    const ventana = 5 * 60 * 1000;
+    const porUsuario = {};
+    filas.forEach(f => {
+      if(!f.usuario_id || !f.fecha) return;
+      if(!porUsuario[f.usuario_id]) porUsuario[f.usuario_id] = [];
+      porUsuario[f.usuario_id].push({ t: new Date(f.fecha).getTime(), fila: f });
+    });
+    Object.entries(porUsuario).forEach(([uid, arr]) => {
+      arr.sort((a,b)=>a.t-b.t);
+      for(let i=0; i<arr.length; i++){
+        let j=i, count=0;
+        while(j<arr.length && arr[j].t - arr[i].t <= ventana){ count++; j++; }
+        if(count >= 50){
+          h.patronesMasivos.push({
+            usuario_id: uid,
+            nombre: nombreUsr(uid),
+            cantidad: count,
+            desde: new Date(arr[i].t).toISOString(),
+            hasta: new Date(arr[i+count-1].t).toISOString()
+          });
+          break;
+        }
+      }
+    });
+
+    // 7. Fuera de horario por rol indebido
+    filas.forEach(f => {
+      if(!f.fecha || !f.usuario_id) return;
+      const d = new Date(f.fecha);
+      const hora = d.getHours(), dow = d.getDay();
+      const fueraH = (hora >= 22 || hora < 6 || dow === 0 || dow === 6);
+      if(!fueraH) return;
+      const u = usersMap.get(f.usuario_id);
+      if(!u) return;
+      // Admin/desarrollador pueden trabajar a cualquier hora, ignoramos
+      if(['admin','desarrollador','direccion'].includes(u.rol)) return;
+      h.fueraHorarioRolIndebido.push({ ...f, _rol: u.rol });
+    });
+
+    _intrusos.resultados = { hallazgos: h, nombreUsr, totalEscaneado: filas.length, desde, dias };
+    _intrusos.lastRun = new Date().toISOString();
+  } catch(e){
+    _intrusos.resultados = { error: e.message || String(e) };
+  } finally {
+    _intrusos.ejecutando = false;
+    _intrusosRender();
+  }
+};
+
+function _intrusosRender(){
+  const cont = document.getElementById('detectorIntrusos');
+  if(!cont) return;
+
+  if(_intrusos.ejecutando){
+    cont.innerHTML = '<div style="padding:20px;text-align:center;color:#6b7280">⏳ Escaneando auditoría y comparando…</div>';
+    return;
+  }
+
+  if(!_intrusos.resultados){
+    cont.innerHTML = `<div style="padding:18px;background:#f9fafb;border-radius:8px;border:1px solid #e5e7eb">
+      <h3 style="margin:0 0 10px;color:#1d3a5f">🛡️ Detector de intrusos</h3>
+      <p style="font-size:13px;color:#374151;margin:0 0 12px">Escanea la tabla <code>auditoria</code> de los últimos 30 días buscando señales de accesos no autorizados: operaciones sin autor, usuarios fantasma, cambios en tablas sensibles, DELETE críticos y patrones masivos.</p>
+      <button onclick="ejecutarDetectorIntrusos()" style="padding:9px 18px;background:#1d3a5f;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600">🔍 Ejecutar escaneo</button>
+    </div>`;
+    return;
+  }
+
+  if(_intrusos.resultados.error){
+    cont.innerHTML = `<div style="padding:18px;background:#fef2f2;border-radius:8px;border:1px solid #fca5a5;color:#991b1b">
+      <h3>❌ Error al escanear</h3>
+      <p>${escH(_intrusos.resultados.error)}</p>
+      <button onclick="ejecutarDetectorIntrusos()" style="padding:7px 14px;background:#dc2626;color:#fff;border:none;border-radius:4px;cursor:pointer">Reintentar</button>
+    </div>`;
+    return;
+  }
+
+  const { hallazgos: h, nombreUsr, totalEscaneado, dias } = _intrusos.resultados;
+  const total = Object.values(h).reduce((s,arr)=>s+arr.length,0);
+  const lastRun = new Date(_intrusos.lastRun).toLocaleString('es-AR');
+
+  let semaforo, semaforoColor, semaforoMsg;
+  if(total === 0){ semaforo='🟢'; semaforoColor='#16a34a'; semaforoMsg='LIMPIO'; }
+  else if(h.patronesMasivos.length || h.usuariosFantasma.length || h.huerfanasSinUsuario.length || h.deleteCriticos.length){ semaforo='🔴'; semaforoColor='#dc2626'; semaforoMsg='ANOMALÍAS GRAVES — revisar ahora'; }
+  else { semaforo='🟡'; semaforoColor='#d97706'; semaforoMsg='revisar'; }
+
+  const fmtFecha = (fe) => { try { return new Date(fe).toLocaleString('es-AR',{dateStyle:'short',timeStyle:'short'}); } catch(e){ return fe; } };
+
+  const seccion = (titulo, emoji, items, descripcion, renderFila) => {
+    if(!items.length) return `<div style="padding:8px 12px;background:#f0fdf4;border-left:3px solid #22c55e;margin-bottom:6px;font-size:12px;color:#166534">${emoji} <strong>${titulo}</strong> · 0 hallazgos</div>`;
+    const color = items.length > 10 ? '#fef2f2' : '#fffbeb';
+    const border = items.length > 10 ? '#dc2626' : '#d97706';
+    return `<details style="margin-bottom:8px;border:1px solid ${border};border-radius:6px;background:${color}">
+      <summary style="cursor:pointer;padding:10px 14px;font-weight:600;color:#1d3a5f">${emoji} ${titulo} · <strong style="color:${border}">${items.length} hallazgos</strong></summary>
+      <div style="padding:8px 14px 14px;font-size:12px">
+        <p style="color:#374151;margin:0 0 10px">${descripcion}</p>
+        <div style="max-height:320px;overflow-y:auto">${items.slice(0,100).map(renderFila).join('')}</div>
+        ${items.length>100?`<p style="color:#6b7280;margin-top:8px;font-style:italic">Mostrando 100 de ${items.length}</p>`:''}
+      </div>
+    </details>`;
+  };
+
+  const filaStd = (f) => `<div style="padding:6px 8px;border-bottom:1px solid #fde68a;display:grid;grid-template-columns:130px 100px 1fr 140px;gap:8px;align-items:center">
+    <span style="font-size:11px;color:#6b7280">${fmtFecha(f.fecha)}</span>
+    <span style="font-weight:700;color:#1d3a5f;font-size:11px">${escH(f.operacion||'?')}</span>
+    <span style="font-size:11px">${escH(f.tabla||'?')} · <em style="color:#6b7280">${escH((f.registro_id||'').toString().slice(0,50))}</em></span>
+    <span style="font-size:10px;color:#374151">${escH(nombreUsr(f.usuario_id))}</span>
+  </div>`;
+
+  cont.innerHTML = `
+    <div style="padding:16px;background:#fff;border:2px solid ${semaforoColor};border-radius:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <div>
+          <h3 style="margin:0;color:#1d3a5f;font-size:16px">🛡️ Detector de intrusos</h3>
+          <p style="margin:2px 0 0;font-size:12px;color:#6b7280">Última ejecución: ${lastRun} · ${totalEscaneado.toLocaleString('es-AR')} operaciones escaneadas (últimos ${dias} días)</p>
+        </div>
+        <div style="text-align:center">
+          <div style="font-size:32px">${semaforo}</div>
+          <div style="font-size:11px;font-weight:700;color:${semaforoColor}">${semaforoMsg}</div>
+        </div>
+      </div>
+
+      <div style="margin-top:14px;padding:10px;background:#f9fafb;border-radius:6px;display:flex;gap:10px;flex-wrap:wrap;font-size:12px">
+        <div><strong>${h.huerfanasSinUsuario.length}</strong> sin autor</div>
+        <div>·</div>
+        <div><strong>${h.huerfanasAppDesconocida.length}</strong> app desconocida</div>
+        <div>·</div>
+        <div><strong>${h.usuariosFantasma.length}</strong> usuarios fantasma</div>
+        <div>·</div>
+        <div><strong>${h.cambiosSensibles.length}</strong> cambios sensibles</div>
+        <div>·</div>
+        <div><strong>${h.deleteCriticos.length}</strong> DELETE críticos</div>
+        <div>·</div>
+        <div><strong>${h.patronesMasivos.length}</strong> patrones masivos</div>
+        <div>·</div>
+        <div><strong>${h.fueraHorarioRolIndebido.length}</strong> fuera horario rol indebido</div>
+      </div>
+
+      <div style="margin-top:14px">
+        ${seccion('Operaciones sin autor identificado', '👤❌', h.huerfanasSinUsuario,
+          'Operaciones donde <code>usuario_id</code> es NULL y no provienen del trigger automático. Posible acceso directo con service_role o un bypass de las apps.', filaStd)}
+
+        ${seccion('Operaciones con app desconocida', '📱❌', h.huerfanasAppDesconocida,
+          'Operaciones cuyo campo <code>app</code> no está en la lista oficial (' + APPS_OFICIALES.join(', ') + '). Sospechoso.', filaStd)}
+
+        ${seccion('Usuarios fantasma (ya no existen)', '👻', h.usuariosFantasma,
+          'El <code>usuario_id</code> de la operación no existe más en la tabla usuarios. Puede ser una cuenta borrada después de modificar, o un ID inventado.', filaStd)}
+
+        ${seccion('Cambios en tablas sensibles', '⚙️', h.cambiosSensibles,
+          'Cambios en tablas de configuración del colegio (' + TABLAS_SENSIBLES.join(', ') + '). Revisá si fueron autorizados.', filaStd)}
+
+        ${seccion('DELETE en tablas críticas', '🗑️', h.deleteCriticos,
+          'Borrado de registros en tablas importantes (' + TABLAS_CRITICAS_DELETE.join(', ') + '). Verificá que cada borrado tenga sentido.', filaStd)}
+
+        ${seccion('Patrones masivos (50+ ops en 5 min)', '⚡', h.patronesMasivos,
+          'Usuarios que hicieron 50 o más operaciones en menos de 5 minutos. Típico de un script automatizado atacando la base.',
+          p => `<div style="padding:8px;border-bottom:1px solid #fde68a;font-size:12px">
+            <strong>${escH(p.nombre)}</strong> · ${p.cantidad} operaciones entre ${fmtFecha(p.desde)} y ${fmtFecha(p.hasta)}
+          </div>`)}
+
+        ${seccion('Fuera de horario por rol no esperado', '🌙', h.fueraHorarioRolIndebido,
+          'Operaciones entre las 22:00 y 6:00 o en fin de semana hechas por roles que normalmente no trabajan a esas horas (docentes, psicopedagogos, coordinadores).',
+          f => filaStd(f) + `<div style="padding:2px 14px;font-size:10px;color:#92400e">⚠ rol al momento del escaneo: ${escH(f._rol)}</div>`)}
+      </div>
+
+      <div style="margin-top:14px;text-align:right">
+        <button onclick="ejecutarDetectorIntrusos()" style="padding:7px 14px;background:#1d3a5f;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px">🔄 Volver a escanear</button>
+      </div>
+    </div>
+  `;
+}
 
 </script>
 
